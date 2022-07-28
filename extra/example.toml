@@ -1,0 +1,16 @@
+[controller]
+# host-port of the controller 
+domain = "localhost:8000"
+
+# Optional flag to use http/ws instead of their TLS counterparts
+#insecure = false
+access_token = ""
+
+[[stress]]
+runtime = 100
+room = ""
+participants_per_room = 30
+
+# currently not working
+send_chat_messages = true
+use_webrtc = true
