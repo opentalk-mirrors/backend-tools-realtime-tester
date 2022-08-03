@@ -1,12 +1,11 @@
 use config::{Config, ConfigError, Environment, File};
 use serde::Deserialize;
 use std::path::Path;
-use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub controller: ControllerSettings,
-    pub stress: Vec<StressSettings>,
+    pub stress: Stress,
 }
 
 impl Settings {
@@ -15,7 +14,7 @@ impl Settings {
 
         cfg.merge(File::from(file_name.as_ref()))?;
 
-        let env = Environment::with_prefix("K3K_OBLSK").separator("__");
+        let env = Environment::with_prefix("K3K_STRESS").separator("__");
 
         cfg.merge(env)?;
 
@@ -23,22 +22,55 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ControllerSettings {
     pub domain: String,
     #[serde(default)]
     pub insecure: bool,
-
-    pub access_token: String,
+    pub access_token: Option<String>,
 }
 
-#[derive(Deserialize, Clone)]
-pub struct StressSettings {
-    pub rooms: Option<u32>,
-    pub room: Option<Uuid>,
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stress {
+    #[serde(flatten)]
+    pub strategy: Strategy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "strategy", rename_all = "snake_case")]
+pub enum Strategy {
+    SingleRoom(SingleRoomStressSettings),
+    MultiRoom(MultiRoomStressSettings),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Basic {
+    pub room_id: String,
+    pub room_pw: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CallIn {
+    pub call_in_id: String,
+    pub call_in_pw: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "authentication", rename_all = "snake_case")]
+pub enum AuthenticationSettings {
+    AccessToken(Basic),
+    CallIn(CallIn),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SingleRoomStressSettings {
+    #[serde(flatten)]
+    pub authentication: AuthenticationSettings,
+    pub participants: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MultiRoomStressSettings {
+    pub rooms: u32,
     pub participants_per_room: u32,
-    #[serde(default)]
-    pub send_chat_messages: bool,
-    #[serde(default)]
-    pub use_webrtc: bool,
 }

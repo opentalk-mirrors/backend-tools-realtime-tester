@@ -1,318 +1,332 @@
-use crate::http::start;
-use crate::media::{HandleEvent, MediaTaskHandle, Target};
-use crate::settings::Settings;
-use crate::websocket::{Participant, Websocket, WebsocketEvent};
-use anyhow::Result;
-use rand::Rng;
-use reqwest::Client;
-use std::future::pending;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::broadcast;
-use tokio::time::{interval, Interval, Sleep};
+use crate::publish::{MediaToSignalingMessage, PublishingPipelineHandle};
+use crate::settings::ControllerSettings;
+use anyhow::{bail, Context, Result};
+use futures::{SinkExt, StreamExt};
+use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
+use serde_json::json;
+use std::fmt::Display;
+use tokio::net::TcpStream;
+use tokio::select;
+use tokio::sync::{broadcast, mpsc};
+use tt::tungstenite::http::Request;
+use tt::tungstenite::Message;
+use tt::{MaybeTlsStream, WebSocketStream};
+use uuid::Uuid;
 
-/// State of the signaling task
-enum State {
-    /// Running until state changes
-    Running,
-
-    /// An error occurred and the SIP session has to be terminated
-    Quitting,
-}
-
-/// Per Call main-loop
-///
-/// Handles all the signaling associated with SIP (after accepting the Call)
-/// and the websocket connection to the controller.
+/// Signaling to the K3K-Controller
 pub struct Signaling {
-    settings: Arc<Settings>,
+    /// Id of this Signaling connection in the conference
+    participant_id: Uuid,
 
-    /// Reqwest HTTP client
-    client: Client,
+    /// internal publish ID (for the publishing pipeline)
+    publish_id: Option<u64>,
 
-    /// Name of the user (usually the phone number or Anonymous)
-    name: Option<String>,
+    /// Handle to the publishing pipeline
+    publish_handle: PublishingPipelineHandle,
 
-    /// The websocket connection to the controller
-    /// Will be initialized once the user typed in
-    /// the correct digits to enter a room
-    websocket: Option<Websocket>,
+    /// channel receiver which will contain events sent from the gstreamer task
+    publish_receiver: mpsc::Receiver<MediaToSignalingMessage>,
 
-    /// Handle to the media task
-    media: MediaTaskHandle,
-
-    /// Current state of the signaling
-    state: State,
-
-    /// DTMF ID is set before connecting the websocket
-    dtmf_id: String,
-    /// DTMF ID is set before connecting the websocket
-    dtmf_pw: String,
-
-    /// List of participants inside the room,
-    /// unused before initiating the websocket connection
-    participants: Vec<Participant>,
-
-    /// Interval in which actions are taken
-    action_interval: Interval,
-
-    timeout: Pin<Box<Sleep>>,
+    /// Websocket connection
+    websocket: WebSocketStream<MaybeTlsStream<TcpStream>>,
 
     /// Application shutdown signal
     shutdown: broadcast::Receiver<()>,
 }
 
 impl Signaling {
-    /// Create a new Signaling from a newly established SIP session
-    pub fn new(
-        settings: Arc<Settings>,
-        client: Client,
-        name: Option<String>,
-        media: MediaTaskHandle,
+    /// Connect to the k3K controller with the given settings and parameters
+    pub async fn connect(
+        settings: &ControllerSettings,
         shutdown: broadcast::Receiver<()>,
-        timeout: Sleep,
-    ) -> Self {
-        Self {
-            settings,
-            client,
-            name,
-            websocket: None,
-            media,
-            state: State::Running,
-            dtmf_id: String::new(),
-            dtmf_pw: String::new(),
-            participants: Vec::new(),
-            action_interval: interval(Duration::from_secs(5)),
-            timeout: Box::pin(timeout),
-            shutdown,
-        }
-    }
+        publish_handle: PublishingPipelineHandle,
+        ticket: String,
+        display_name: String,
+    ) -> Result<Self> {
+        // Construct websocket uri
+        let uri = if settings.insecure {
+            format!("ws://{}/signaling", settings.domain)
+        } else {
+            format!("wss://{}/signaling", settings.domain)
+        };
 
-    /// Run until completion
-    pub async fn run(&mut self) -> Result<()> {
-        while matches!(self.state, State::Running) {
-            tokio::select! {
-                _ = self.action_interval.tick() => {
-                    self.take_random_action().await?;
-                }
-                _ = &mut self.timeout => {
-                    // self.state = State::Quitting;
-                }
-                event = self.media.poll_event() => {
-                    if let Err(e) = self.handle_media_event(event).await {
-                        log::error!("failed to handle media event, {:?}", e);
-                        self.state = State::Quitting;
-                    }
-                }
-                event = websocket_receive(&mut self.websocket) => {
-                    if let Err(e) = self.handle_websocket_event(event).await {
-                        log::error!("failed to handle websocket event, {:?}", e);
-                        self.state = State::Quitting;
-                    }
-                }
-                _ = self.shutdown.recv() => {
-                    self.state = State::Quitting;
-                }
-            }
-        }
+        // Build initial websocket HTTP request
+        let request = Request::get(uri)
+            .header(
+                SEC_WEBSOCKET_PROTOCOL,
+                format!("k3k-signaling-json-v1.0,ticket#{ticket}"),
+            )
+            .body(())?;
 
-        if let Some(websocket) = &mut self.websocket {
-            websocket.close().await?;
-        }
+        // Connect using the request to the K3K-Controller
+        let (mut websocket, _) = tt::connect_async(request).await?;
 
-        Ok(())
-    }
-
-    pub async fn join_(&mut self, id: String, pw: String) -> Result<()> {
-        self.dtmf_id = id;
-        self.dtmf_pw = pw;
-
-        self.join().await?;
-
-        // Send publish command to media task
-        self.media.send_create_publish()?;
-
-        // Websocket is set on join
-        let websocket = self.websocket.as_mut().unwrap();
-
-        // Subscribe to all participants that currently publish
-        for participant in &self.participants {
-            if participant.control.left_at.is_none() && participant.media.video.is_some() {
-                websocket.subscribe(participant.id).await?;
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn handle_media_event(&mut self, event: HandleEvent) -> Result<()> {
-        match event {
-            HandleEvent::Error => {
-                self.state = State::Quitting;
-            }
-            HandleEvent::IceCandidate {
-                target,
-                candidate,
-                mline_index,
-            } => {
-                if let Some(websocket) = &mut self.websocket {
-                    match target {
-                        Target::Publish => {
-                            websocket
-                                .send_ice_candidate(None, candidate, mline_index)
-                                .await?
-                        }
-                        Target::Subscribe(uuid) => {
-                            websocket
-                                .send_ice_candidate(Some(uuid), candidate, mline_index)
-                                .await?
-                        }
-                    }
-                }
-            }
-            HandleEvent::NoMoreIceCandidates(target) => {
-                if let Some(websocket) = &mut self.websocket {
-                    match target {
-                        Target::Publish => {
-                            websocket.publish_complete().await?;
-                        }
-                        Target::Subscribe(uuid) => {
-                            websocket.subscribe_complete(uuid).await?;
-                        }
-                    }
-                }
-            }
-            HandleEvent::PublishOffer(offer) => {
-                if let Some(websocket) = &mut self.websocket {
-                    websocket.publish(&offer).await?;
-                }
-            }
-            HandleEvent::SubscribeAnswer { uuid, answer } => {
-                if let Some(websocket) = &mut self.websocket {
-                    websocket.subscribe_answer(uuid, answer).await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn handle_websocket_event(&mut self, event: Result<WebsocketEvent>) -> Result<()> {
-        let websocket = self.websocket.as_mut().expect("websocket must be set");
-
-        match event? {
-            WebsocketEvent::SubscribeOffer { offer, uuid } => {
-                self.media.send_create_subscribe(uuid, offer)?;
-            }
-            WebsocketEvent::PublishResponse { response } => {
-                self.media.send_publish_response(response)?;
-            }
-            WebsocketEvent::Joined(participant) => {
-                log::debug!("Participant {} joined!", participant.id);
-
-                if participant.media.video.is_some() {
-                    websocket.subscribe(participant.id).await?;
-                }
-
-                self.participants.push(participant);
-            }
-            WebsocketEvent::Update(updated) => {
-                if let Some(current) = self.participants.iter_mut().find(|p| p.id == updated.id) {
-                    match (&current.media.video, &updated.media.video) {
-                        (Some(_), None) => {
-                            log::debug!("Participant {} no longer publishing!", updated.id);
-
-                            self.media.send_remove_subscribe(updated.id)?;
-                        }
-                        (None, Some(_)) => {
-                            log::debug!("Participant {} is now publishing!", updated.id);
-
-                            websocket.subscribe(updated.id).await?;
-                        }
-                        _ => {
-                            // ignore
-                        }
-                    }
-
-                    // update participant state
-                    *current = updated;
-                } else {
-                    log::warn!("received update for unknown participant");
-                }
-            }
-            WebsocketEvent::Left(assoc) => {
-                if let Some(i) = self.participants.iter().position(|p| p.id == assoc.id) {
-                    let participant = self.participants.remove(i);
-
-                    if participant.media.video.is_some() {
-                        self.media.send_remove_subscribe(participant.id)?;
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn join(&mut self) -> Result<()> {
-        let ticket = start(
-            &self.client,
-            &self.settings.controller,
-            &self.dtmf_id,
-            &self.dtmf_pw,
+        // Send the join message
+        send(
+            &mut websocket,
+            json!({
+                "namespace": "control",
+                "payload": {
+                    "action": "join",
+                    "display_name": display_name
+                }}
+            ),
         )
         .await?;
 
-        let mut websocket = Websocket::connect(&self.settings.controller, ticket).await?;
+        // Wait for the response to the join and extract our participant id from the response!
+        let participant_id = if let proto::Payload::Control {
+            payload: proto::ControlPayload::JoinSuccess { id },
+        } = recv_payload(&mut websocket).await?
+        {
+            id
+        } else {
+            bail!("unexpected message after join");
+        };
 
-        let name = self.name.as_deref().unwrap_or("Anonymous");
+        let publish_receiver = publish_handle.create_publish().await;
 
-        self.participants = websocket.join(name).await?;
+        Ok(Self {
+            participant_id,
+            publish_handle,
+            publish_id: None,
+            publish_receiver,
+            websocket,
+            shutdown,
+        })
+    }
 
-        self.websocket = Some(websocket);
+    /// Run the signaling task until terminated via the shutdown signal
+    pub async fn run(&mut self) -> Result<()> {
+        loop {
+            select! {
+                msg = recv_payload(&mut self.websocket) => {
+                    let msg = msg?;
+
+                    self.handle_websocket_msg(msg).await?;
+                }
+                msg = self.publish_receiver.recv() => {
+                    self.handle_publish_msg(msg.unwrap()).await?
+                }
+                _ = self.shutdown.recv() => {
+                    return Ok(())
+                }
+            }
+        }
+    }
+
+    async fn handle_websocket_msg(&mut self, msg: proto::Payload) -> Result<()> {
+        match msg {
+            proto::Payload::Control { payload: _ } => {}
+            proto::Payload::Media { payload } => match payload {
+                proto::MediaPayload::SdpOffer(_offer) => todo!(),
+                proto::MediaPayload::SdpAnswer(answer) => {
+                    if let Some(id) = self.publish_id {
+                        self.publish_handle.receive_answer(id, answer.sdp).await?;
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Handle messages from the publishing task
+    async fn handle_publish_msg(&mut self, msg: MediaToSignalingMessage) -> Result<()> {
+        match msg {
+            MediaToSignalingMessage::Created { id, offer } => {
+                self.publish_id = Some(id);
+
+                send(
+                    &mut self.websocket,
+                    json!({
+                        "namespace": "media",
+                        "payload": {
+                            "action": "publish",
+                            "target": self.participant_id,
+                            "media_session_type": "video",
+                            "sdp": offer
+                        }
+                    }),
+                )
+                .await?;
+            }
+            MediaToSignalingMessage::Candidate { mline, candidate } => {
+                send(
+                    &mut self.websocket,
+                    json!({
+                        "namespace": "media",
+                        "payload": {
+                            "action": "sdp_candidate",
+                            "candidate": {
+                                "candidate": candidate,
+                                "sdpMLineIndex": mline,
+                            },
+                            "target": self.participant_id,
+                            "media_session_type": "video",
+                        }
+                    }),
+                )
+                .await?;
+            }
+            MediaToSignalingMessage::EndOfCandidates => {
+                send(
+                    &mut self.websocket,
+                    json!({
+                        "namespace": "media",
+                        "payload": {
+                            "action": "sdp_end_of_candidates",
+                            "target": self.participant_id,
+                            "media_session_type": "video",
+                        }
+                    }),
+                )
+                .await?;
+
+                send(
+                    &mut self.websocket,
+                    json!({
+                        "namespace": "media",
+                        "payload": {
+                            "action": "publish_complete",
+                            "media_session_type": "video",
+                            "media_session_state": {
+                                "audio": true,
+                                "video": true
+                            }
+                        }
+                    }),
+                )
+                .await?;
+            }
+        }
 
         Ok(())
     }
 
-    async fn take_random_action(&mut self) -> Result<()> {
-        if let Some(websocket) = &mut self.websocket {
-            let x: i32 = {
-                let mut x = rand::thread_rng();
-                x.gen_range(0..2)
-            };
+    /// Close the signaling connection
+    pub async fn close(mut self) -> Result<()> {
+        self.websocket.close(None).await?;
+        Ok(())
+    }
+}
 
-            match x {
-                0 => {
-                    // if self.settings.stress.send_chat_messages {
-                    //     websocket.send_chat_message().await
-                    // } else {
-                    //     Ok(())
-                    // }
-                    Ok(())
-                }
-                1 => {
-                    // if self.settings.stress.send_chat_messages {
-                    //     // websocket.send_mute(rand::random(), false).await
+/// Write any `impl Display` to the websocket
+async fn send(
+    websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    data: impl Display,
+) -> Result<()> {
+    // println!("Send: {data}");
 
-                    // } else {
-                    //     Ok(())
-                    // }
+    websocket
+        .send(Message::Text(data.to_string()))
+        .await
+        .context("Failed to send data to websocket")?;
+    Ok(())
+}
 
-                    Ok(())
-                }
-                _ => unreachable!(),
-            }
-        } else {
-            Ok(())
+/// Receive text data and parse it into the Payload type
+async fn recv_payload(
+    websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<proto::Payload> {
+    loop {
+        let payload = recv(websocket).await?;
+
+        // println!("Receive: {payload}");
+
+        if let Ok(payload) = serde_json::from_str(&payload) {
+            return Ok(payload);
         }
     }
 }
 
-async fn websocket_receive(websocket: &mut Option<Websocket>) -> Result<WebsocketEvent> {
-    if let Some(websocket) = websocket {
-        websocket.receive().await
-    } else {
-        pending().await
+// Receive any text data from the websocket and handle other events silently
+async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Result<String> {
+    loop {
+        match websocket
+            .next()
+            .await
+            .transpose()
+            .context("Failed to receive data from websocket")?
+        {
+            Some(Message::Ping(data)) => websocket.send(Message::Pong(data)).await?,
+            Some(Message::Text(data)) => {
+                return Ok(data);
+            }
+            Some(msg) => {
+                eprintln!("ignored websocket message {msg:?}");
+            }
+            None => bail!("websocket connection closed"),
+        }
+    }
+}
+
+/// Incoming types from the controller to us
+mod proto {
+    use serde::Deserialize;
+    use uuid::Uuid;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "namespace")]
+    pub enum Payload {
+        #[serde(rename = "control")]
+        Control { payload: ControlPayload },
+        #[serde(rename = "media")]
+        Media { payload: MediaPayload },
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "message")]
+    pub enum MediaPayload {
+        #[serde(rename = "sdp_offer")]
+        SdpOffer(Sdp),
+        #[serde(rename = "sdp_answer")]
+        SdpAnswer(Sdp),
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct Sdp {
+        pub sdp: String,
+        pub source: Uuid,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "message", rename_all = "snake_case")]
+    pub enum ControlPayload {
+        JoinSuccess { id: Uuid },
+        Update(Participant),
+        Joined(Participant),
+        Left(AssociatedParticipant),
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct AssociatedParticipant {
+        pub id: Uuid,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct Participant {
+        pub id: Uuid,
+
+        pub control: ControlData,
+
+        #[serde(default)]
+        pub media: MediaData,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct ControlData {
+        pub left_at: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    pub struct MediaData {
+        pub video: Option<MediaSessionState>,
+        pub screen: Option<MediaSessionState>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct MediaSessionState {
+        pub video: bool,
+        pub audio: bool,
     }
 }

@@ -1,43 +1,29 @@
-# K3K Obelisk
+# K3K Stress testing tool
 
-SIP bridge for the K3K conference system.
+GStreamer powered WebRTC stress/load test client
 
-## Build the container image
+This tool allows making a custom amount of connections (Websocket + WebRTC) to a configured K3K Controller.
 
-The `Dockerfile` is located in `ci/Dockerfile`.
+Currently it allows for joining a single room multiple times either via the SIP-Start endpoint or via an
+access token which must be set in the configuration file.
 
-To build the image, execute in the root of the repository:
+See `extras/example.toml` for information about configuration.
 
-```bash
- docker build -f ci/Dockerfile . --tag <your tag>
-```
+The configuration file must be placed in the `pwd` and be named `config.toml`.
 
-## GStreamer Pipeline (greatly simplified)
+> Note that currently the amount of users is NOT representable as this client only
+> PUBLISHES media but does not subscribe to it leading to a lot less downstream traffic.
 
-```mermaid
-graph LR
-  subgraph pipeline
-    subgraph sip_bin
 
-      sip-audio-input --> rtp-session
-      rtp-session --> sip-audio-output
-    end
-    
-    sip-audio-output --> webrtc-publish
-
-    track-player --> subscriber-audiomix
-    subscriber-audiomix --> sip-audio-input
-
-    webrtc-subscriber:PARTICIPANT_ID --> subscriber-audiomix
-    
-    subgraph n-subscribers
-        webrtc-subscriber:PARTICIPANT_ID
-    end
-  end
-
-  janus-gateway --> |RTP/RTCP| webrtc-subscriber:PARTICIPANT_ID
-  webrtc-publish --> |RTP/RTCP| janus-gateway
-
-  phone .- |RTP/RTCP| rtp-session
+## Building (Docker)
 
 ```
+docker build -f ci/Dockerfile . --tag <imagetag>
+```
+
+## Running (Docker)
+
+```
+docker run --rm --mount type=bind,source=$(pwd)/config.toml,target=/stress/config.toml <imagetag>
+```
+
