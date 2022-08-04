@@ -34,6 +34,17 @@ pub struct ControllerSettings {
 pub struct Stress {
     #[serde(flatten)]
     pub strategy: Strategy,
+
+    #[serde(flatten)]
+    pub media: MediaSettings,
+    #[serde(default)]
+    pub join_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MediaSettings {
+    pub video_width: u32,
+    pub video_height: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]

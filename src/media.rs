@@ -7,6 +7,8 @@ use gst::{Element, GhostPad, Pipeline};
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::settings::MediaSettings;
+
 /// Command to the media task
 ///
 /// Sent from the signaling task or gstreamer callbacks
@@ -70,13 +72,13 @@ impl MediaPipelineHandle {
     /// Create a new pipeline and return Self
     ///
     /// The pipeline is being run on a glib task
-    pub async fn create_pipeline(context: MainContext) -> Self {
+    pub async fn create_pipeline(context: MainContext, settings: MediaSettings) -> Self {
         // oneshot channel to notify when pipeline is created
         let (tx_created, rx_created) = oneshot::channel();
 
         // Spawn the actual pipeline task
         context.spawn(async move {
-            let (tx, p) = MediaPipeline::new();
+            let (tx, p) = MediaPipeline::new(settings);
             tx_created.send(tx).expect("create was cancelled");
 
             // Run the pipeline until the end!
@@ -134,6 +136,8 @@ impl MediaPipelineHandle {
 
 /// The pipeline which runs on the glib runtime
 struct MediaPipeline {
+    _settings: MediaSettings,
+
     next_client_id: u64,
 
     /// Mapping of client ids to related data like their publish-webrtcbin
@@ -161,14 +165,14 @@ impl Drop for MediaPipeline {
 }
 
 impl MediaPipeline {
-    fn new() -> (mpsc::Sender<Command>, Self) {
+    fn new(settings: MediaSettings) -> (mpsc::Sender<Command>, Self) {
         // Create initial pipline
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
         let pipeline = gst::parse_launch(
-            r#"
-            videotestsrc is-live=true pattern=ball ! vp8enc deadline=1 ! tee name=video-tee
+            &format!(r#"
+            videotestsrc is-live=true pattern=ball ! video/x-raw,width={},height={} ! vp8enc deadline=1 ! tee name=video-tee
             audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee
-        "#,
+            "#, settings.video_width, settings.video_height),
         )
         .unwrap();
 
@@ -239,6 +243,7 @@ impl MediaPipeline {
         }
 
         let ret = Self {
+            _settings: settings,
             next_client_id: 0,
             clients: HashMap::new(),
             pipeline,

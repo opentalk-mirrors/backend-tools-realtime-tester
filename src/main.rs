@@ -7,7 +7,8 @@ use settings::{
     AuthenticationSettings, ControllerSettings, Settings, SingleRoomStressSettings, Strategy,
 };
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::time::Duration;
+use tokio::{sync::broadcast, time::sleep};
 
 mod http;
 mod media;
@@ -52,7 +53,9 @@ async fn async_main(main_loop: MainLoop) -> Result<()> {
     let settings = Arc::new(settings);
 
     // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let pipeline = MediaPipelineHandle::create_pipeline(main_loop.context()).await;
+    let pipeline =
+        MediaPipelineHandle::create_pipeline(main_loop.context(), settings.stress.media.clone())
+            .await;
 
     match &settings.stress.strategy {
         Strategy::SingleRoom(stress_settings) => {
@@ -97,13 +100,17 @@ async fn run_single_room(
 ) -> Result<()> {
     let http_client = reqwest::Client::new();
 
-    for i in 0..stress_settings.participants {
+    for task_id in 0..stress_settings.participants {
+        if let ms @ 1.. = settings.stress.join_delay_ms {
+            sleep(Duration::from_millis(ms)).await;
+        }
+
         let future = participant_task(
             settings.clone(),
             http_client.clone(),
             stress_settings.clone(),
             publish_handle.clone(),
-            i,
+            task_id,
         );
 
         tokio::spawn(async move {

@@ -12,6 +12,12 @@ access_token = ""
 # The stress test settings
 [stress]
 
+video_width = 1280
+video_height = 720
+
+# Deplay the participants joining
+#join_delay_ms = 0
+
 ### single room basic join
 # The stress strategy. Must be `single_room` or `multi_room`.
 # `single_room` will have this client join a single existing room.
