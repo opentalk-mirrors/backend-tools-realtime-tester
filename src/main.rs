@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use glib::MainLoop;
 use gst::glib;
-use publish::PublishingPipelineHandle;
+use media::MediaPipelineHandle;
 use reqwest::Client;
 use settings::{
     AuthenticationSettings, ControllerSettings, Settings, SingleRoomStressSettings, Strategy,
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 mod http;
-mod publish;
+mod media;
 mod settings;
 mod signaling;
 
@@ -52,7 +52,7 @@ async fn async_main(main_loop: MainLoop) -> Result<()> {
     let settings = Arc::new(settings);
 
     // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let pipeline = PublishingPipelineHandle::create_pipeline(main_loop.context()).await;
+    let pipeline = MediaPipelineHandle::create_pipeline(main_loop.context()).await;
 
     match &settings.stress.strategy {
         Strategy::SingleRoom(stress_settings) => {
@@ -93,7 +93,7 @@ async fn request_ticket(
 async fn run_single_room(
     settings: Arc<Settings>,
     stress_settings: SingleRoomStressSettings,
-    publish_handle: PublishingPipelineHandle,
+    publish_handle: MediaPipelineHandle,
 ) -> Result<()> {
     let http_client = reqwest::Client::new();
 
@@ -124,7 +124,7 @@ async fn participant_task(
     settings: Arc<Settings>,
     http_client: reqwest::Client,
     stress_settings: SingleRoomStressSettings,
-    publish_handle: PublishingPipelineHandle,
+    publish_handle: MediaPipelineHandle,
     task_id: u32,
 ) -> Result<()> {
     let ticket = request_ticket(

@@ -1,4 +1,4 @@
-use crate::publish::{MediaToSignalingMessage, PublishingPipelineHandle};
+use crate::media::{MediaPipelineHandle, MediaToSignalingMessage, Target};
 use crate::settings::ControllerSettings;
 use anyhow::{bail, Context, Result};
 use futures::{SinkExt, StreamExt};
@@ -11,24 +11,26 @@ use tokio::sync::{broadcast, mpsc};
 use tt::tungstenite::http::Request;
 use tt::tungstenite::Message;
 use tt::{MaybeTlsStream, WebSocketStream};
-use uuid::Uuid;
 
 /// Signaling to the K3K-Controller
 pub struct Signaling {
     /// Id of this Signaling connection in the conference
-    participant_id: Uuid,
+    participant_id: String,
 
-    /// internal publish ID (for the publishing pipeline)
-    publish_id: Option<u64>,
+    /// internal media ID (for the media pipeline)
+    media_id: Option<u64>,
 
-    /// Handle to the publishing pipeline
-    publish_handle: PublishingPipelineHandle,
+    /// Handle to the media pipeline
+    media_handle: MediaPipelineHandle,
 
-    /// channel receiver which will contain events sent from the gstreamer task
-    publish_receiver: mpsc::Receiver<MediaToSignalingMessage>,
+    /// channel receiver which will contain events sent from the media task
+    media_receiver: mpsc::Receiver<MediaToSignalingMessage>,
 
     /// Websocket connection
     websocket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+
+    /// List of all remote participant states
+    participants: Vec<proto::Participant>,
 
     /// Application shutdown signal
     shutdown: broadcast::Receiver<()>,
@@ -39,7 +41,7 @@ impl Signaling {
     pub async fn connect(
         settings: &ControllerSettings,
         shutdown: broadcast::Receiver<()>,
-        publish_handle: PublishingPipelineHandle,
+        publish_handle: MediaPipelineHandle,
         ticket: String,
         display_name: String,
     ) -> Result<Self> {
@@ -75,22 +77,24 @@ impl Signaling {
         .await?;
 
         // Wait for the response to the join and extract our participant id from the response!
-        let participant_id = if let proto::Payload::Control {
-            payload: proto::ControlPayload::JoinSuccess { id },
+        let (participant_id, participants) = if let proto::Payload::Control {
+            payload: proto::ControlPayload::JoinSuccess { id, participants },
         } = recv_payload(&mut websocket).await?
         {
-            id
+            (id, participants)
         } else {
             bail!("unexpected message after join");
         };
 
+        // Prepare the publishing of media
         let publish_receiver = publish_handle.create_publish().await;
 
         Ok(Self {
             participant_id,
-            publish_handle,
-            publish_id: None,
-            publish_receiver,
+            media_handle: publish_handle,
+            media_id: None,
+            media_receiver: publish_receiver,
+            participants,
             websocket,
             shutdown,
         })
@@ -105,8 +109,8 @@ impl Signaling {
 
                     self.handle_websocket_msg(msg).await?;
                 }
-                msg = self.publish_receiver.recv() => {
-                    self.handle_publish_msg(msg.unwrap()).await?
+                msg = self.media_receiver.recv() => {
+                    self.handle_media_task_msg(msg.unwrap()).await?
                 }
                 _ = self.shutdown.recv() => {
                     return Ok(())
@@ -117,12 +121,63 @@ impl Signaling {
 
     async fn handle_websocket_msg(&mut self, msg: proto::Payload) -> Result<()> {
         match msg {
-            proto::Payload::Control { payload: _ } => {}
+            proto::Payload::Control { payload } => match payload {
+                proto::ControlPayload::JoinSuccess { .. } => {}
+                proto::ControlPayload::Update(participant) => {
+                    if let Some(idx) = self
+                        .participants
+                        .iter()
+                        .position(|p| p.id == participant.id)
+                    {
+                        let old = std::mem::replace(&mut self.participants[idx], participant);
+                        let new = &self.participants[idx];
+
+                        if old.publishes() && !new.publishes() {
+                            self.media_handle
+                                .remove_subscribe(
+                                    self.media_id.context("missing media_id")?,
+                                    old.id,
+                                )
+                                .await?;
+                        } else if new.publishes() && !old.publishes() {
+                            subscribe_to(&mut self.websocket, &new.id).await?;
+                        }
+                    }
+                }
+                proto::ControlPayload::Joined(participant) => {
+                    if participant.publishes() {
+                        subscribe_to(&mut self.websocket, &participant.id).await?;
+                    }
+
+                    self.participants.push(participant);
+                }
+                proto::ControlPayload::Left(participant) => {
+                    if let Some(idx) = self
+                        .participants
+                        .iter()
+                        .position(|p| p.id == participant.id)
+                    {
+                        self.participants.remove(idx);
+                        self.media_handle
+                            .remove_subscribe(
+                                self.media_id.context("missing media_id")?,
+                                participant.id,
+                            )
+                            .await?;
+                    }
+                }
+            },
             proto::Payload::Media { payload } => match payload {
-                proto::MediaPayload::SdpOffer(_offer) => todo!(),
+                proto::MediaPayload::SdpOffer(offer) => {
+                    if let Some(id) = self.media_id {
+                        self.media_handle
+                            .create_subscribe(id, offer.source, offer.sdp)
+                            .await?;
+                    }
+                }
                 proto::MediaPayload::SdpAnswer(answer) => {
-                    if let Some(id) = self.publish_id {
-                        self.publish_handle.receive_answer(id, answer.sdp).await?;
+                    if let Some(id) = self.media_id {
+                        self.media_handle.receive_answer(id, answer.sdp).await?;
                     }
                 }
             },
@@ -131,10 +186,10 @@ impl Signaling {
     }
 
     /// Handle messages from the publishing task
-    async fn handle_publish_msg(&mut self, msg: MediaToSignalingMessage) -> Result<()> {
+    async fn handle_media_task_msg(&mut self, msg: MediaToSignalingMessage) -> Result<()> {
         match msg {
-            MediaToSignalingMessage::Created { id, offer } => {
-                self.publish_id = Some(id);
+            MediaToSignalingMessage::PublishCreated { id, offer } => {
+                self.media_id = Some(id);
 
                 send(
                     &mut self.websocket,
@@ -149,8 +204,24 @@ impl Signaling {
                     }),
                 )
                 .await?;
+
+                // For every publishing participant send subscribe request
+                for participant in &self.participants {
+                    if participant.publishes() {
+                        subscribe_to(&mut self.websocket, &participant.id).await?;
+                    }
+                }
             }
-            MediaToSignalingMessage::Candidate { mline, candidate } => {
+            MediaToSignalingMessage::Candidate {
+                target,
+                mline,
+                candidate,
+            } => {
+                let target_id = match &target {
+                    Target::Publish => &self.participant_id,
+                    Target::Subscribe(participant_id) => participant_id,
+                };
+
                 send(
                     &mut self.websocket,
                     json!({
@@ -161,38 +232,63 @@ impl Signaling {
                                 "candidate": candidate,
                                 "sdpMLineIndex": mline,
                             },
-                            "target": self.participant_id,
+                            "target": target_id,
                             "media_session_type": "video",
                         }
                     }),
                 )
                 .await?;
             }
-            MediaToSignalingMessage::EndOfCandidates => {
-                send(
-                    &mut self.websocket,
-                    json!({
-                        "namespace": "media",
-                        "payload": {
-                            "action": "sdp_end_of_candidates",
-                            "target": self.participant_id,
-                            "media_session_type": "video",
-                        }
-                    }),
-                )
-                .await?;
+            MediaToSignalingMessage::EndOfCandidates(target) => {
+                let target_id = match &target {
+                    Target::Publish => &self.participant_id,
+                    Target::Subscribe(participant_id) => participant_id,
+                };
 
                 send(
                     &mut self.websocket,
                     json!({
                         "namespace": "media",
                         "payload": {
-                            "action": "publish_complete",
+                            "action": "sdp_end_of_candidates",
+                            "target": target_id,
                             "media_session_type": "video",
-                            "media_session_state": {
-                                "audio": true,
-                                "video": true
+                        }
+                    }),
+                )
+                .await?;
+
+                if let Target::Publish = target {
+                    send(
+                        &mut self.websocket,
+                        json!({
+                            "namespace": "media",
+                            "payload": {
+                                "action": "publish_complete",
+                                "media_session_type": "video",
+                                "media_session_state": {
+                                    "audio": true,
+                                    "video": true
+                                }
                             }
+                        }),
+                    )
+                    .await?;
+                }
+            }
+            MediaToSignalingMessage::SubscriptionCreated {
+                participant_id,
+                answer,
+            } => {
+                send(
+                    &mut self.websocket,
+                    json!({
+                        "namespace": "media",
+                        "payload": {
+                            "action": "sdp_answer",
+                            "sdp": answer,
+                            "target": participant_id,
+                            "media_session_type": "video",
                         }
                     }),
                 )
@@ -260,10 +356,27 @@ async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
     }
 }
 
+async fn subscribe_to(
+    websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    participant_id: &str,
+) -> Result<()> {
+    send(
+        websocket,
+        json!({
+            "namespace": "media",
+            "payload": {
+                "action": "subscribe",
+                "target": participant_id,
+                "media_session_type": "video",
+            }
+        }),
+    )
+    .await
+}
+
 /// Incoming types from the controller to us
 mod proto {
     use serde::Deserialize;
-    use uuid::Uuid;
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "namespace")]
@@ -286,13 +399,16 @@ mod proto {
     #[derive(Debug, Deserialize)]
     pub struct Sdp {
         pub sdp: String,
-        pub source: Uuid,
+        pub source: String,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "message", rename_all = "snake_case")]
     pub enum ControlPayload {
-        JoinSuccess { id: Uuid },
+        JoinSuccess {
+            id: String,
+            participants: Vec<Participant>,
+        },
         Update(Participant),
         Joined(Participant),
         Left(AssociatedParticipant),
@@ -300,17 +416,23 @@ mod proto {
 
     #[derive(Debug, Deserialize)]
     pub struct AssociatedParticipant {
-        pub id: Uuid,
+        pub id: String,
     }
 
     #[derive(Debug, Deserialize)]
     pub struct Participant {
-        pub id: Uuid,
+        pub id: String,
 
         pub control: ControlData,
 
         #[serde(default)]
         pub media: MediaData,
+    }
+
+    impl Participant {
+        pub fn publishes(&self) -> bool {
+            self.control.left_at.is_none() && self.media.video.is_some()
+        }
     }
 
     #[derive(Debug, Deserialize)]

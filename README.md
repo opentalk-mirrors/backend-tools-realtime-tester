@@ -11,10 +11,6 @@ See `extras/example.toml` for information about configuration.
 
 The configuration file must be placed in the `pwd` and be named `config.toml`.
 
-> Note that currently the amount of users is NOT representable as this client only
-> PUBLISHES media but does not subscribe to it leading to a lot less downstream traffic.
-
-
 ## Building (Docker)
 
 ```

@@ -7,49 +7,76 @@ use gst::{Element, GhostPad, Pipeline};
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
-/// Command to the publishing task
+/// Command to the media task
 ///
 /// Sent from the signaling task or gstreamer callbacks
 enum Command {
-    /// Create a publishing webrtcbin
-    CreateWebRtc {
+    /// Create a media publish webrtcbin
+    WebRtcCreatePublish {
+        /// Channel to send events related to the created webrtcbin to
         tx: mpsc::Sender<MediaToSignalingMessage>,
     },
+
     /// Send a message to the signaling with the given id
     /// used from the message bus callbacke
     SendToSignalingTask(u64, MediaToSignalingMessage),
 
     /// Send an SDP answer to a webrtcbin object
     WebRtcReceiveAnswer(u64, String),
+
+    /// Create subscription for given id, participant_id and SDP offer
+    WebRtcCreateSubscription(u64, String, String),
+
+    /// Remove the subscription with the given id and participant_id
+    WebRtcRemoveSubscription(u64, String),
 }
 
 /// Message sent from the publishing task to the signaling task
 #[derive(Debug)]
 pub enum MediaToSignalingMessage {
-    Created { id: u64, offer: String },
-    Candidate { mline: u32, candidate: String },
-    EndOfCandidates,
+    PublishCreated {
+        id: u64,
+        offer: String,
+    },
+    Candidate {
+        target: Target,
+        mline: u32,
+        candidate: String,
+    },
+    EndOfCandidates(Target),
+    SubscriptionCreated {
+        participant_id: String,
+        answer: String,
+    },
 }
 
-/// Handle to the publishing pipeline which is managed inside a task
+#[derive(Debug)]
+pub enum Target {
+    /// Targeting the publish webrtc stream
+    Publish,
+    /// Targeting the subscribe webrtcstream for the given participant_id
+    Subscribe(String),
+}
+
+/// Handle to the media pipeline which is managed inside a task
 ///
-/// Sends commands to the glib task which is handling the gstreamer pipeline
+/// Sends commands to the glib task which is running the gstreamer pipeline
 #[derive(Clone)]
-pub struct PublishingPipelineHandle {
+pub struct MediaPipelineHandle {
     tx: mpsc::Sender<Command>,
 }
 
-impl PublishingPipelineHandle {
-    /// Create a new publishing pipeline an return Self
+impl MediaPipelineHandle {
+    /// Create a new pipeline and return Self
     ///
-    /// The pipeline is being controlled on a glib task
+    /// The pipeline is being run on a glib task
     pub async fn create_pipeline(context: MainContext) -> Self {
         // oneshot channel to notify when pipeline is created
         let (tx_created, rx_created) = oneshot::channel();
 
         // Spawn the actual pipeline task
         context.spawn(async move {
-            let (tx, p) = PublishingPipeline::new();
+            let (tx, p) = MediaPipeline::new();
             tx_created.send(tx).expect("create was cancelled");
 
             // Run the pipeline until the end!
@@ -62,39 +89,78 @@ impl PublishingPipelineHandle {
         Self { tx }
     }
 
+    /// Instruct the media task to create a publish webrtc object
     pub async fn create_publish(&self) -> mpsc::Receiver<MediaToSignalingMessage> {
         let (tx, rx) = mpsc::channel(32);
 
-        // Discard result, rx.await will fail since the sender will be dropped if the publishing task is gone
-        let _ = self.tx.send(Command::CreateWebRtc { tx }).await;
+        // Discard result, rx.await will fail since the sender will be dropped if the media task is gone
+        let _ = self.tx.send(Command::WebRtcCreatePublish { tx }).await;
 
         rx
     }
 
+    /// Send a SDP answer to a publish webrtc connection
     pub async fn receive_answer(&self, id: u64, answer: String) -> Result<()> {
         self.tx
             .send(Command::WebRtcReceiveAnswer(id, answer))
             .await
             .ok()
-            .context("failed to send ReceiveAnswer message")
+            .context("failed to send WebRtcReceiveAnswer message")
+    }
+
+    /// Create a webrtc subscription
+    pub async fn create_subscribe(
+        &self,
+        id: u64,
+        participant_id: String,
+        offer: String,
+    ) -> Result<()> {
+        self.tx
+            .send(Command::WebRtcCreateSubscription(id, participant_id, offer))
+            .await
+            .ok()
+            .context("failed to send WebRtcCreateSubscription message")
+    }
+
+    /// Remove a webrtc subscription
+    pub async fn remove_subscribe(&self, id: u64, participant_id: String) -> Result<()> {
+        self.tx
+            .send(Command::WebRtcRemoveSubscription(id, participant_id))
+            .await
+            .ok()
+            .context("failed to send WebRtcRemoveSubscription message")
     }
 }
 
 /// The pipeline which runs on the glib runtime
-struct PublishingPipeline {
-    next_id: u64,
-    map: HashMap<u64, (Element, mpsc::Sender<MediaToSignalingMessage>)>,
+struct MediaPipeline {
+    next_client_id: u64,
+
+    /// Mapping of client ids to related data like their publish-webrtcbin
+    /// and channel to send them messages
+    clients: HashMap<u64, Client>,
+
+    /// GStreamer pipeline in which all the magic happens
     pipeline: Pipeline,
+
+    /// Command receiver
     rx: mpsc::Receiver<Command>,
 }
 
-impl Drop for PublishingPipeline {
+struct Client {
+    publish_webrtcbin: Element,
+    tx: mpsc::Sender<MediaToSignalingMessage>,
+
+    subscriptions: HashMap<String, gst::Bin>,
+}
+
+impl Drop for MediaPipeline {
     fn drop(&mut self) {
         self.pipeline.set_state(gst::State::Null).unwrap();
     }
 }
 
-impl PublishingPipeline {
+impl MediaPipeline {
     fn new() -> (mpsc::Sender<Command>, Self) {
         // Create initial pipline
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
@@ -128,27 +194,37 @@ impl PublishingPipeline {
                     if name == "ice-gathering-state" {
                         let obj_name = obj.name();
 
-                        // Get the id of the webrtcbin by splitting the name at ':'
+                        // Get the id and target of the webrtcbin by splitting the name at ':'
                         let id = if obj_name.starts_with("publish:") {
                             if let Some((_, id)) = obj_name.split_once(':') {
-                                id.parse::<u64>().ok()
+                                Some((id.parse::<u64>().unwrap(), Target::Publish))
                             } else {
                                 None
                             }
+                        } else if obj_name.starts_with("subscribe:") {
+                            let mut split = obj_name.split(':');
+
+                            // Parse subscribe:{id}:{participant_id} to {id} and {participant_id}
+                            let _ = split.next().unwrap();
+                            let id = split.next().unwrap();
+                            let id = id.parse::<u64>().unwrap();
+                            let participant_id = split.next().unwrap();
+
+                            Some((id, Target::Subscribe(participant_id.into())))
                         } else {
                             None
                         };
 
                         // Convert the value in the property event to the WebRTCICEGatheringState and compare it
                         // If its `Complete` send a `EndOfCandidates` to the signaling task
-                        if let Some(id) = id {
+                        if let Some((id, target)) = id {
                             if let Some(value) = value.and_then(|value| {
                                 value.get::<gst_webrtc::WebRTCICEGatheringState>().ok()
                             }) {
                                 if value == gst_webrtc::WebRTCICEGatheringState::Complete {
                                     tx.blocking_send(Command::SendToSignalingTask(
                                         id,
-                                        MediaToSignalingMessage::EndOfCandidates,
+                                        MediaToSignalingMessage::EndOfCandidates(target),
                                     ))
                                     .ok();
                                 }
@@ -163,8 +239,8 @@ impl PublishingPipeline {
         }
 
         let ret = Self {
-            next_id: 0,
-            map: HashMap::new(),
+            next_client_id: 0,
+            clients: HashMap::new(),
             pipeline,
             rx,
         };
@@ -176,11 +252,11 @@ impl PublishingPipeline {
     async fn run(mut self) {
         while let Some(msg) = self.rx.recv().await {
             match msg {
-                Command::CreateWebRtc { tx } => {
+                Command::WebRtcCreatePublish { tx } => {
                     // Register new client by creating an id and inserting the sender into
                     // the tx_map so messages can be sent later
-                    let id = self.next_id;
-                    self.next_id += 1;
+                    let id = self.next_client_id;
+                    self.next_client_id += 1;
 
                     let name = format!("publish:{id}");
 
@@ -241,7 +317,14 @@ impl PublishingPipeline {
                     webrtcbin.add_property_notify_watch(None, true);
 
                     // Register the new webrtcbin in our map
-                    self.map.insert(id, (webrtcbin.clone(), tx.clone()));
+                    self.clients.insert(
+                        id,
+                        Client {
+                            publish_webrtcbin: webrtcbin.clone(),
+                            tx: tx.clone(),
+                            subscriptions: HashMap::new(),
+                        },
+                    );
 
                     // Register callback in the webrtcbin
                     webrtcbin.connect(
@@ -255,8 +338,12 @@ impl PublishingPipeline {
                         let mline = values[1].get::<u32>().expect("mline_index is guint");
                         let candidate = values[2].get::<String>().expect("candidate is gchararray");
 
-                        tx.blocking_send(MediaToSignalingMessage::Candidate { mline, candidate })
-                            .unwrap();
+                        tx.blocking_send(MediaToSignalingMessage::Candidate {
+                            target: Target::Publish,
+                            mline,
+                            candidate,
+                        })
+                        .unwrap();
 
                         None
                     });
@@ -266,22 +353,119 @@ impl PublishingPipeline {
                 }
                 Command::SendToSignalingTask(id, msg) => {
                     // Just forward the message to the appropriate task
-                    if let Some((_, tx)) = self.map.get(&id) {
-                        tx.send(msg).await.ok();
+                    if let Some(client) = self.clients.get(&id) {
+                        client.tx.send(msg).await.ok();
                     }
                 }
                 Command::WebRtcReceiveAnswer(id, answer) => {
                     // Call `set-remote-description` on the webrtcbin with the given id
-                    if let Some((webrtcbin, _)) = self.map.get(&id) {
+                    if let Some(client) = self.clients.get(&id) {
                         let answer = gst_webrtc::WebRTCSessionDescription::new(
                             gst_webrtc::WebRTCSDPType::Answer,
                             gst_sdp::SDPMessage::parse_buffer(answer.as_bytes()).unwrap(),
                         );
 
-                        webrtcbin.emit_by_name::<()>(
+                        client.publish_webrtcbin.emit_by_name::<()>(
                             "set-remote-description",
                             &[&answer, &None::<gst::Promise>],
                         );
+                    }
+                }
+                Command::WebRtcCreateSubscription(id, participant_id, offer) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        let name = format!("subscribe:{id}:{participant_id}");
+
+                        // Create a new pipeline for the subscription. This just discard both video and audio streams
+                        //
+                        // To have some fun with the received data one can use autovideo and autoaudiosink like:
+                        //
+                        // {name}. ! rtpvp8depay ! vp8dec ! autovideosink
+                        // {name}. ! rtpopusdepay ! opusdec ! autoaudiosink
+                        let bin = gst::parse_bin_from_description(
+                            &format!(
+                                r#"
+                                webrtcbin name={name}
+
+                                {name}. ! fakesink
+                                {name}. ! fakesink
+                                "#
+                            ),
+                            false,
+                        )
+                        .unwrap();
+
+                        // Add bin to current pipeline
+                        self.pipeline.add(&bin).unwrap();
+
+                        let webrtcbin = bin.by_name(&name).unwrap();
+
+                        // https://www.w3.org/TR/webrtc/#rtcbundlepolicy-enum
+                        webrtcbin.set_property_from_str("bundle-policy", "max-bundle");
+
+                        // Add property notify watch to webrtcbin to get notified when ice-connection-state changes
+                        webrtcbin.add_property_notify_watch(None, true);
+
+                        //  Parse SDP offer
+                        let offer = gst_webrtc::WebRTCSessionDescription::new(
+                            gst_webrtc::WebRTCSDPType::Offer,
+                            gst_sdp::SDPMessage::parse_buffer(offer.as_bytes()).unwrap(),
+                        );
+
+                        // Set element in the bin to playing
+                        bin.set_state(gst::State::Playing).unwrap();
+
+                        // Set remote offer as remote description
+                        webrtcbin.emit_by_name::<()>(
+                            "set-remote-description",
+                            &[&offer, &None::<gst::Promise>],
+                        );
+
+                        // Create on-create callback
+                        let on_create_answer = {
+                            let tx = client.tx.clone();
+                            let webrtcbin = webrtcbin.clone();
+                            let participant_id = participant_id.clone();
+
+                            gst::Promise::with_change_func(move |answer| {
+                                //  ON CREATE ANSWER CALLBACK
+
+                                // Get the (just created) SDP answer
+                                let answer = answer
+                                    .unwrap()
+                                    .unwrap()
+                                    .get::<gst_webrtc::WebRTCSessionDescription>("answer")
+                                    .unwrap();
+
+                                // Set the answer as local description
+                                webrtcbin.emit_by_name::<()>(
+                                    "set-local-description",
+                                    &[&answer, &None::<gst::Promise>],
+                                );
+
+                                // Send SDP offer to the signaling task
+                                tx.blocking_send(MediaToSignalingMessage::SubscriptionCreated {
+                                    participant_id,
+                                    answer: answer.sdp().to_string(),
+                                })
+                                .unwrap();
+                            })
+                        };
+
+                        // Call create-answer
+                        webrtcbin.emit_by_name::<()>(
+                            "create-answer",
+                            &[&None::<gst::Structure>, &on_create_answer],
+                        );
+
+                        client.subscriptions.insert(participant_id, bin);
+                    }
+                }
+                Command::WebRtcRemoveSubscription(id, participant_id) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        if let Some(bin) = client.subscriptions.remove(&participant_id) {
+                            bin.set_state(gst::State::Null).unwrap();
+                            self.pipeline.remove(&bin).unwrap();
+                        }
                     }
                 }
             }
@@ -316,7 +500,7 @@ fn webrtcbin_on_negotiation_needed(
                     .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
 
                 // Send SDP offer to the signaling task
-                tx.blocking_send(MediaToSignalingMessage::Created {
+                tx.blocking_send(MediaToSignalingMessage::PublishCreated {
                     id,
                     offer: offer.sdp().to_string(),
                 })
