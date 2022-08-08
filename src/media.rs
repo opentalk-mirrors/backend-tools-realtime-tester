@@ -12,11 +12,12 @@ use crate::settings::MediaSettings;
 /// Command to the media task
 ///
 /// Sent from the signaling task or gstreamer callbacks
+#[derive(Debug)]
 enum Command {
     /// Create a media publish webrtcbin
     WebRtcCreatePublish {
         /// Channel to send events related to the created webrtcbin to
-        tx: mpsc::Sender<MediaToSignalingMessage>,
+        tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
     },
 
     /// Send a message to the signaling with the given id
@@ -65,7 +66,7 @@ pub enum Target {
 /// Sends commands to the glib task which is running the gstreamer pipeline
 #[derive(Clone)]
 pub struct MediaPipelineHandle {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::UnboundedSender<Command>,
 }
 
 impl MediaPipelineHandle {
@@ -92,20 +93,22 @@ impl MediaPipelineHandle {
     }
 
     /// Instruct the media task to create a publish webrtc object
-    pub async fn create_publish(&self) -> mpsc::Receiver<MediaToSignalingMessage> {
-        let (tx, rx) = mpsc::channel(32);
+    pub async fn create_publish(&self) -> Result<mpsc::UnboundedReceiver<MediaToSignalingMessage>> {
+        let (tx, rx) = mpsc::unbounded_channel();
 
         // Discard result, rx.await will fail since the sender will be dropped if the media task is gone
-        let _ = self.tx.send(Command::WebRtcCreatePublish { tx }).await;
+        self.tx
+            .send(Command::WebRtcCreatePublish { tx })
+            .ok()
+            .context("Failed to send WebRtcCreatedPublish command")?;
 
-        rx
+        Ok(rx)
     }
 
     /// Send a SDP answer to a publish webrtc connection
     pub async fn receive_answer(&self, id: u64, answer: String) -> Result<()> {
         self.tx
             .send(Command::WebRtcReceiveAnswer(id, answer))
-            .await
             .ok()
             .context("failed to send WebRtcReceiveAnswer message")
     }
@@ -119,7 +122,6 @@ impl MediaPipelineHandle {
     ) -> Result<()> {
         self.tx
             .send(Command::WebRtcCreateSubscription(id, participant_id, offer))
-            .await
             .ok()
             .context("failed to send WebRtcCreateSubscription message")
     }
@@ -128,7 +130,6 @@ impl MediaPipelineHandle {
     pub async fn remove_subscribe(&self, id: u64, participant_id: String) -> Result<()> {
         self.tx
             .send(Command::WebRtcRemoveSubscription(id, participant_id))
-            .await
             .ok()
             .context("failed to send WebRtcRemoveSubscription message")
     }
@@ -148,12 +149,12 @@ struct MediaPipeline {
     pipeline: Pipeline,
 
     /// Command receiver
-    rx: mpsc::Receiver<Command>,
+    rx: mpsc::UnboundedReceiver<Command>,
 }
 
 struct Client {
     publish_webrtcbin: Element,
-    tx: mpsc::Sender<MediaToSignalingMessage>,
+    tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
 
     subscriptions: HashMap<String, gst::Bin>,
 }
@@ -165,12 +166,12 @@ impl Drop for MediaPipeline {
 }
 
 impl MediaPipeline {
-    fn new(settings: MediaSettings) -> (mpsc::Sender<Command>, Self) {
-        // Create initial pipline
+    fn new(settings: MediaSettings) -> (mpsc::UnboundedSender<Command>, Self) {
+        // Create initial pipeline
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
         let pipeline = gst::parse_launch(
             &format!(r#"
-            videotestsrc is-live=true pattern=ball ! video/x-raw,width={},height={} ! vp8enc deadline=1 ! tee name=video-tee
+            videotestsrc is-live=true pattern=ball ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee
             audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee
             "#, settings.video_width, settings.video_height),
         )
@@ -180,7 +181,7 @@ impl MediaPipeline {
             .downcast::<gst::Pipeline>()
             .expect("not a pipeline");
 
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::unbounded_channel();
 
         {
             // Get the pipeline bus and register a watch
@@ -226,11 +227,11 @@ impl MediaPipeline {
                                 value.get::<gst_webrtc::WebRTCICEGatheringState>().ok()
                             }) {
                                 if value == gst_webrtc::WebRTCICEGatheringState::Complete {
-                                    tx.blocking_send(Command::SendToSignalingTask(
+                                    tx.send(Command::SendToSignalingTask(
                                         id,
                                         MediaToSignalingMessage::EndOfCandidates(target),
                                     ))
-                                    .ok();
+                                    .unwrap();
                                 }
                             }
                         }
@@ -343,7 +344,7 @@ impl MediaPipeline {
                         let mline = values[1].get::<u32>().expect("mline_index is guint");
                         let candidate = values[2].get::<String>().expect("candidate is gchararray");
 
-                        tx.blocking_send(MediaToSignalingMessage::Candidate {
+                        tx.send(MediaToSignalingMessage::Candidate {
                             target: Target::Publish,
                             mline,
                             candidate,
@@ -359,7 +360,7 @@ impl MediaPipeline {
                 Command::SendToSignalingTask(id, msg) => {
                     // Just forward the message to the appropriate task
                     if let Some(client) = self.clients.get(&id) {
-                        client.tx.send(msg).await.ok();
+                        client.tx.send(msg).unwrap();
                     }
                 }
                 Command::WebRtcReceiveAnswer(id, answer) => {
@@ -448,7 +449,7 @@ impl MediaPipeline {
                                 );
 
                                 // Send SDP offer to the signaling task
-                                tx.blocking_send(MediaToSignalingMessage::SubscriptionCreated {
+                                tx.send(MediaToSignalingMessage::SubscriptionCreated {
                                     participant_id,
                                     answer: answer.sdp().to_string(),
                                 })
@@ -481,7 +482,7 @@ impl MediaPipeline {
 fn webrtcbin_on_negotiation_needed(
     webrtcbin: Element,
     id: u64,
-    tx: mpsc::Sender<MediaToSignalingMessage>,
+    tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
 ) -> impl Fn(&[glib::Value]) -> Option<glib::Value> {
     move |_| {
         // Create the callback which is called when create-offer is completed
@@ -505,7 +506,7 @@ fn webrtcbin_on_negotiation_needed(
                     .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
 
                 // Send SDP offer to the signaling task
-                tx.blocking_send(MediaToSignalingMessage::PublishCreated {
+                tx.send(MediaToSignalingMessage::PublishCreated {
                     id,
                     offer: offer.sdp().to_string(),
                 })
