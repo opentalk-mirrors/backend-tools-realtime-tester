@@ -1,3 +1,5 @@
+use crate::settings::Settings;
+use crate::settings::Strategy;
 use anyhow::{Context, Result};
 use glib::MainContext;
 use gst::glib;
@@ -5,9 +7,8 @@ use gst::prelude::*;
 use gst::traits::{ElementExt, GstBinExt, PadExt};
 use gst::{Element, GhostPad, Pipeline};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-
-use crate::settings::MediaSettings;
 
 /// Command to the media task
 ///
@@ -24,8 +25,14 @@ enum Command {
     /// used from the message bus callbacke
     SendToSignalingTask(u64, MediaToSignalingMessage),
 
-    /// Send an SDP answer to a webrtcbin object
+    /// Send a SDP answer to a webrtcbin object
     WebRtcReceiveAnswer(u64, String),
+
+    /// Send a SDP candidate - participant, candidate, mlineindex
+    WebRtcReceiveCandidate(u64, Option<String>, String, u64),
+
+    /// Send a SDP end-of-candidates - participant, mlineindex
+    WebRtcReceiveEndOfCandidates(u64, Option<String>, u64),
 
     /// Create subscription for given id, participant_id and SDP offer
     WebRtcCreateSubscription(u64, String, String),
@@ -73,7 +80,7 @@ impl MediaPipelineHandle {
     /// Create a new pipeline and return Self
     ///
     /// The pipeline is being run on a glib task
-    pub async fn create_pipeline(context: MainContext, settings: MediaSettings) -> Self {
+    pub async fn create_pipeline(context: MainContext, settings: Arc<Settings>) -> Self {
         // oneshot channel to notify when pipeline is created
         let (tx_created, rx_created) = oneshot::channel();
 
@@ -113,6 +120,42 @@ impl MediaPipelineHandle {
             .context("failed to send WebRtcReceiveAnswer message")
     }
 
+    /// Send a SDP answer to a publish webrtc connection
+    pub async fn receive_candidate(
+        &self,
+        id: u64,
+        participant_id: Option<String>,
+        candidate: String,
+        mlineindex: u64,
+    ) -> Result<()> {
+        self.tx
+            .send(Command::WebRtcReceiveCandidate(
+                id,
+                participant_id,
+                candidate,
+                mlineindex,
+            ))
+            .ok()
+            .context("failed to send WebRtcReceiveAnswer message")
+    }
+
+    /// Send a SDP answer to a publish webrtc connection
+    pub async fn receive_end_of_candidates(
+        &self,
+        id: u64,
+        participant_id: Option<String>,
+        mlineindex: u64,
+    ) -> Result<()> {
+        self.tx
+            .send(Command::WebRtcReceiveEndOfCandidates(
+                id,
+                participant_id,
+                mlineindex,
+            ))
+            .ok()
+            .context("failed to send WebRtcReceiveAnswer message")
+    }
+
     /// Create a webrtc subscription
     pub async fn create_subscribe(
         &self,
@@ -137,7 +180,7 @@ impl MediaPipelineHandle {
 
 /// The pipeline which runs on the glib runtime
 struct MediaPipeline {
-    _settings: MediaSettings,
+    settings: Arc<Settings>,
 
     next_client_id: u64,
 
@@ -156,7 +199,12 @@ struct Client {
     publish_webrtcbin: Element,
     tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
 
-    subscriptions: HashMap<String, gst::Bin>,
+    subscriptions: HashMap<String, Subscription>,
+}
+
+struct Subscription {
+    bin: gst::Bin,
+    webrtcbin: Element,
 }
 
 impl Drop for MediaPipeline {
@@ -166,14 +214,14 @@ impl Drop for MediaPipeline {
 }
 
 impl MediaPipeline {
-    fn new(settings: MediaSettings) -> (mpsc::UnboundedSender<Command>, Self) {
+    fn new(settings: Arc<Settings>) -> (mpsc::UnboundedSender<Command>, Self) {
         // Create initial pipeline
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
         let pipeline = gst::parse_launch(
             &format!(r#"
             videotestsrc is-live=true pattern=ball ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee
             audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee
-            "#, settings.video_width, settings.video_height),
+            "#, settings.stress.media.video_width, settings.stress.media.video_height),
         )
         .unwrap();
 
@@ -244,7 +292,7 @@ impl MediaPipeline {
         }
 
         let ret = Self {
-            _settings: settings,
+            settings,
             next_client_id: 0,
             clients: HashMap::new(),
             pipeline,
@@ -282,9 +330,6 @@ impl MediaPipeline {
                             {name}.
 
                     "#), false).unwrap();
-
-                    // Pause pipeline for our modification (TODO: is this needed?)
-                    self.pipeline.set_state(gst::State::Paused).unwrap();
 
                     // Add the newly created publish bin
                     self.pipeline.add(&bin).unwrap();
@@ -354,8 +399,15 @@ impl MediaPipeline {
                         None
                     });
 
-                    // Resume pipeline
-                    self.pipeline.set_state(gst::State::Playing).unwrap();
+                    if let Strategy::SingleRoom(x) = &self.settings.stress.strategy {
+                        if self.clients.len() == x.participants as usize {
+                            // Resume pipeline
+                            self.pipeline.set_state(gst::State::Playing).unwrap();
+                        }
+                    } else {
+                        // Resume pipeline
+                        self.pipeline.set_state(gst::State::Playing).unwrap();
+                    }
                 }
                 Command::SendToSignalingTask(id, msg) => {
                     // Just forward the message to the appropriate task
@@ -463,15 +515,53 @@ impl MediaPipeline {
                             &[&None::<gst::Structure>, &on_create_answer],
                         );
 
-                        client.subscriptions.insert(participant_id, bin);
+                        client
+                            .subscriptions
+                            .insert(participant_id, Subscription { bin, webrtcbin });
                     }
                 }
                 Command::WebRtcRemoveSubscription(id, participant_id) => {
                     if let Some(client) = self.clients.get_mut(&id) {
-                        if let Some(bin) = client.subscriptions.remove(&participant_id) {
-                            bin.set_state(gst::State::Null).unwrap();
-                            self.pipeline.remove(&bin).unwrap();
+                        if let Some(subscription) = client.subscriptions.remove(&participant_id) {
+                            subscription.bin.set_state(gst::State::Null).unwrap();
+                            self.pipeline.remove(&subscription.bin).unwrap();
                         }
+                    }
+                }
+                Command::WebRtcReceiveCandidate(id, participant_id, candidate, mline) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        let webrtcbin = if let Some(participant_id) = participant_id {
+                            if let Some(subscription) = client.subscriptions.get(&participant_id) {
+                                &subscription.webrtcbin
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            &client.publish_webrtcbin
+                        };
+
+                        webrtcbin.emit_by_name::<()>(
+                            "add-ice-candidate",
+                            &[&(mline as u32), &candidate],
+                        );
+                    }
+                }
+                Command::WebRtcReceiveEndOfCandidates(id, participant_id, mline) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        let webrtcbin = if let Some(participant_id) = participant_id {
+                            if let Some(subscription) = client.subscriptions.get(&participant_id) {
+                                &subscription.webrtcbin
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            &client.publish_webrtcbin
+                        };
+
+                        webrtcbin.emit_by_name::<()>(
+                            "add-ice-candidate",
+                            &[&(mline as u32), &None::<String>],
+                        );
                     }
                 }
             }

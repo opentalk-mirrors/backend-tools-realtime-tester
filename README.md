@@ -20,6 +20,6 @@ docker build -f ci/Dockerfile . --tag <imagetag>
 ## Running (Docker)
 
 ```
-docker run --rm --mount type=bind,source=$(pwd)/config.toml,target=/stress/config.toml <imagetag>
+docker run --rm --network host --mount type=bind,source=$(pwd)/config.toml,target=/stress/config.toml <imagetag>
 ```
 

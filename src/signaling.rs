@@ -1,5 +1,5 @@
 use crate::media::{MediaPipelineHandle, MediaToSignalingMessage, Target};
-use crate::settings::ControllerSettings;
+use crate::settings::Settings;
 use anyhow::{bail, Context, Result};
 use futures::{SinkExt, StreamExt};
 use rand::prelude::*;
@@ -7,16 +7,20 @@ use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
 use serde_json::json;
 use std::fmt::Display;
 use std::ops::Range;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::sleep;
 use tt::tungstenite::http::Request;
 use tt::tungstenite::Message;
 use tt::{MaybeTlsStream, WebSocketStream};
 
 /// Signaling to the K3K-Controller
 pub struct Signaling {
+    settings: Arc<Settings>,
+
     /// Id of this Signaling connection in the conference
     participant_id: String,
 
@@ -48,17 +52,17 @@ pub struct Signaling {
 impl Signaling {
     /// Connect to the k3K controller with the given settings and parameters
     pub async fn connect(
-        settings: &ControllerSettings,
+        settings: Arc<Settings>,
         shutdown: broadcast::Receiver<()>,
         publish_handle: MediaPipelineHandle,
         ticket: String,
         display_name: String,
     ) -> Result<Self> {
         // Construct websocket uri
-        let uri = if settings.insecure {
-            format!("ws://{}/signaling", settings.domain)
+        let uri = if settings.controller.insecure {
+            format!("ws://{}/signaling", settings.controller.domain)
         } else {
-            format!("wss://{}/signaling", settings.domain)
+            format!("wss://{}/signaling", settings.controller.domain)
         };
 
         // Build initial websocket HTTP request
@@ -95,12 +99,15 @@ impl Signaling {
             bail!("unexpected message after join");
         };
 
+        println!("{participant_id}: Create publish",);
+
         // Prepare the publishing of media
         let publish_receiver = publish_handle.create_publish().await?;
 
         let video_subscription_range = random_page_range(participants.len());
 
         Ok(Self {
+            settings,
             participant_id,
             publish_started: Instant::now(),
             media_handle: publish_handle,
@@ -199,6 +206,29 @@ impl Signaling {
                         self.media_handle.receive_answer(id, answer.sdp).await?;
                     }
                 }
+                proto::MediaPayload::SdpCandidate(candidate) => {
+                    if let Some(id) = self.media_id {
+                        self.media_handle
+                            .receive_candidate(
+                                id,
+                                (candidate.source == self.participant_id).then(|| candidate.source),
+                                candidate.candidate.candidate,
+                                candidate.candidate.sdp_m_line_index,
+                            )
+                            .await?;
+                    }
+                }
+                proto::MediaPayload::SdpEndOfCandidates(candidate) => {
+                    if let Some(id) = self.media_id {
+                        self.media_handle
+                            .receive_end_of_candidates(
+                                id,
+                                (candidate.source == self.participant_id).then(|| candidate.source),
+                                0,
+                            )
+                            .await?;
+                    }
+                }
             },
         }
         Ok(())
@@ -250,6 +280,11 @@ impl Signaling {
         match msg {
             MediaToSignalingMessage::PublishCreated { id, offer } => {
                 self.media_id = Some(id);
+
+                sleep(Duration::from_millis(
+                    id * self.settings.stress.join_delay_ms,
+                ))
+                .await;
 
                 println!(
                     "{}: Created WebRTC publish in {:?}",
@@ -449,7 +484,7 @@ async fn recv_payload(
     loop {
         let payload = recv(websocket).await?;
 
-        // println!("Receive: {payload}");
+        // println!("RECEIVE: {payload}\n");
 
         if let Ok(payload) = serde_json::from_str(&payload) {
             return Ok(payload);
@@ -535,16 +570,39 @@ mod proto {
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "message")]
+    #[allow(clippy::enum_variant_names)]
     pub enum MediaPayload {
         #[serde(rename = "sdp_offer")]
         SdpOffer(Sdp),
         #[serde(rename = "sdp_answer")]
         SdpAnswer(Sdp),
+        #[serde(rename = "sdp_candidate")]
+        SdpCandidate(SdpCandidate),
+        #[serde(rename = "sdp_end_of_candidates")]
+        SdpEndOfCandidates(SdpEndOfCandidates),
     }
 
     #[derive(Debug, Deserialize)]
     pub struct Sdp {
         pub sdp: String,
+        pub source: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct SdpCandidate {
+        pub candidate: TrickleCandidate,
+        pub source: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct TrickleCandidate {
+        #[serde(rename = "sdpMLineIndex")]
+        pub sdp_m_line_index: u64,
+        pub candidate: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct SdpEndOfCandidates {
         pub source: String,
     }
 

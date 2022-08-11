@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use futures::future::join_all;
 use glib::MainLoop;
 use gst::glib;
 use media::MediaPipelineHandle;
@@ -54,8 +55,7 @@ async fn async_main(main_loop: MainLoop) -> Result<()> {
 
     // Create a gstreamer pipeline used for the publishing on the glib runtime
     let pipeline =
-        MediaPipelineHandle::create_pipeline(main_loop.context(), settings.stress.media.clone())
-            .await;
+        MediaPipelineHandle::create_pipeline(main_loop.context(), settings.clone()).await;
 
     match &settings.stress.strategy {
         Strategy::SingleRoom(stress_settings) => {
@@ -100,6 +100,10 @@ async fn run_single_room(
 ) -> Result<()> {
     let http_client = reqwest::Client::new();
 
+    let (shutdown, _) = broadcast::channel(1);
+
+    let mut join_handles = vec![];
+
     for task_id in 0..stress_settings.participants {
         if let ms @ 1.. = settings.stress.join_delay_ms {
             sleep(Duration::from_millis(ms)).await;
@@ -107,28 +111,36 @@ async fn run_single_room(
 
         let future = participant_task(
             settings.clone(),
+            shutdown.subscribe(),
             http_client.clone(),
             stress_settings.clone(),
             publish_handle.clone(),
             task_id,
         );
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let x = future.await;
 
             if let Err(e) = x {
                 println!("{e:?}");
             }
         });
+
+        join_handles.push(handle);
     }
 
     tokio::signal::ctrl_c().await?;
+
+    shutdown.send(()).unwrap();
+
+    join_all(join_handles).await;
 
     Ok(())
 }
 
 async fn participant_task(
     settings: Arc<Settings>,
+    shutdown: broadcast::Receiver<()>,
     http_client: reqwest::Client,
     stress_settings: SingleRoomStressSettings,
     publish_handle: MediaPipelineHandle,
@@ -142,11 +154,9 @@ async fn participant_task(
     .await
     .context("Failed to get ticket")?;
 
-    let (shutdown, _) = broadcast::channel(1);
-
     let mut signaling = signaling::Signaling::connect(
-        &settings.controller,
-        shutdown.subscribe(),
+        settings.clone(),
+        shutdown,
         publish_handle,
         ticket,
         format!("StressTest{}", task_id),
@@ -155,6 +165,11 @@ async fn participant_task(
     .context("failed to connect to signaling")?;
 
     signaling.run().await?;
+
+    sleep(Duration::from_millis(
+        task_id as u64 * settings.stress.join_delay_ms,
+    ))
+    .await;
 
     signaling.close().await?;
 
