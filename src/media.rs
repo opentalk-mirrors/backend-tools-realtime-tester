@@ -58,6 +58,10 @@ pub enum MediaToSignalingMessage {
         participant_id: String,
         answer: String,
     },
+    MediaReceived {
+        participant_id: String,
+        media_type: String,
+    },
 }
 
 #[derive(Debug)]
@@ -219,9 +223,9 @@ impl MediaPipeline {
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
         let pipeline = gst::parse_launch(
             &format!(r#"
-            videotestsrc is-live=true pattern=ball ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee
+            videotestsrc is-live=true pattern={} ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee
             audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee
-            "#, settings.stress.media.video_width, settings.stress.media.video_height),
+            "#, settings.stress.media.video_pattern, settings.stress.media.video_width, settings.stress.media.video_height),
         )
         .unwrap();
 
@@ -240,50 +244,112 @@ impl MediaPipeline {
             bus.add_watch_local(move |_, msg| {
                 let do_continue = true;
 
-                if let gst::MessageView::PropertyNotify(property) = msg.view() {
-                    let (obj, name, value) = property.get();
+                match msg.view() {
+                    gst::MessageView::PropertyNotify(property) => {
+                        let (obj, name, value) = property.get();
 
-                    // Watch for ice-gathering state changes
-                    if name == "ice-gathering-state" {
-                        let obj_name = obj.name();
+                        // Watch for ice-gathering state changes
+                        if name == "ice-gathering-state" {
+                            let obj_name = obj.name();
 
-                        // Get the id and target of the webrtcbin by splitting the name at ':'
-                        let id = if obj_name.starts_with("publish:") {
-                            if let Some((_, id)) = obj_name.split_once(':') {
-                                Some((id.parse::<u64>().unwrap(), Target::Publish))
+                            // Get the id and target of the webrtcbin by splitting the name at ':'
+                            let id = if obj_name.starts_with("publish:") {
+                                if let Some((_, id)) = obj_name.split_once(':') {
+                                    Some((id.parse::<u64>().unwrap(), Target::Publish))
+                                } else {
+                                    None
+                                }
+                            } else if obj_name.starts_with("subscribe:") {
+                                let mut split = obj_name.split(':');
+
+                                // Parse subscribe:{id}:{participant_id} to {id} and {participant_id}
+                                let _ = split.next().unwrap();
+                                let id = split.next().unwrap();
+                                let id = id.parse::<u64>().unwrap();
+                                let participant_id = split.next().unwrap();
+
+                                Some((id, Target::Subscribe(participant_id.into())))
                             } else {
                                 None
-                            }
-                        } else if obj_name.starts_with("subscribe:") {
-                            let mut split = obj_name.split(':');
+                            };
 
+                            // Convert the value in the property event to the WebRTCICEGatheringState and compare it
+                            // If its `Complete` send a `EndOfCandidates` to the signaling task
+                            if let Some((id, target)) = id {
+                                if let Some(value) = value.and_then(|value| {
+                                    value.get::<gst_webrtc::WebRTCICEGatheringState>().ok()
+                                }) {
+                                    if value == gst_webrtc::WebRTCICEGatheringState::Complete {
+                                        tx.send(Command::SendToSignalingTask(
+                                            id,
+                                            MediaToSignalingMessage::EndOfCandidates(target),
+                                        ))
+                                        .unwrap();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    gst::MessageView::Element(event) => {
+                        let src_element = if let Some(src_element) = event.src() {
+                            src_element
+                        } else {
+                            return Continue(do_continue);
+                        };
+
+                        if !src_element.name().starts_with("debugspy") {
+                            return Continue(do_continue);
+                        }
+
+                        let structure = if let Some(structure) = event.structure() {
+                            structure
+                        } else {
+                            return Continue(do_continue);
+                        };
+
+                        let caps = if let Ok(caps) = structure.get::<gst::Caps>("caps") {
+                            caps
+                        } else {
+                            return Continue(do_continue);
+                        };
+
+                        let caps = if let Some(caps) = caps.structure(0) {
+                            caps
+                        } else {
+                            return Continue(do_continue);
+                        };
+
+                        if caps.name() != "application/x-rtp" {
+                            return Continue(do_continue);
+                        }
+
+                        let media = if let Ok(media) = caps.get::<String>("media") {
+                            media
+                        } else {
+                            return Continue(do_continue);
+                        };
+
+                        if let Some((_, subscribe_name)) = src_element.name().split_once('-') {
+                            src_element.set_property("silent", true);
+
+                            let mut split = subscribe_name.split(':');
                             // Parse subscribe:{id}:{participant_id} to {id} and {participant_id}
                             let _ = split.next().unwrap();
                             let id = split.next().unwrap();
                             let id = id.parse::<u64>().unwrap();
                             let participant_id = split.next().unwrap();
 
-                            Some((id, Target::Subscribe(participant_id.into())))
-                        } else {
-                            None
-                        };
-
-                        // Convert the value in the property event to the WebRTCICEGatheringState and compare it
-                        // If its `Complete` send a `EndOfCandidates` to the signaling task
-                        if let Some((id, target)) = id {
-                            if let Some(value) = value.and_then(|value| {
-                                value.get::<gst_webrtc::WebRTCICEGatheringState>().ok()
-                            }) {
-                                if value == gst_webrtc::WebRTCICEGatheringState::Complete {
-                                    tx.send(Command::SendToSignalingTask(
-                                        id,
-                                        MediaToSignalingMessage::EndOfCandidates(target),
-                                    ))
-                                    .unwrap();
-                                }
-                            }
+                            tx.send(Command::SendToSignalingTask(
+                                id,
+                                MediaToSignalingMessage::MediaReceived {
+                                    participant_id: participant_id.into(),
+                                    media_type: media,
+                                },
+                            ))
+                            .unwrap();
                         }
                     }
+                    _ => {}
                 }
 
                 Continue(do_continue)
@@ -412,7 +478,7 @@ impl MediaPipeline {
                 Command::SendToSignalingTask(id, msg) => {
                     // Just forward the message to the appropriate task
                     if let Some(client) = self.clients.get(&id) {
-                        client.tx.send(msg).unwrap();
+                        let _ = client.tx.send(msg);
                     }
                 }
                 Command::WebRtcReceiveAnswer(id, answer) => {
@@ -444,8 +510,8 @@ impl MediaPipeline {
                                 r#"
                                 webrtcbin name={name}
 
-                                {name}. ! fakesink
-                                {name}. ! fakesink
+                                {name}. ! debugspy name=debugspy1-{name} ! fakesink
+                                {name}. ! debugspy name=debugspy2-{name} ! fakesink
                                 "#
                             ),
                             false,

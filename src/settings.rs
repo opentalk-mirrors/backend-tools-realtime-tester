@@ -45,6 +45,12 @@ pub struct Stress {
 pub struct MediaSettings {
     pub video_width: u32,
     pub video_height: u32,
+    #[serde(default = "default_video_pattern")]
+    pub video_pattern: String,
+}
+
+fn default_video_pattern() -> String {
+    "ball".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +58,15 @@ pub struct MediaSettings {
 pub enum Strategy {
     SingleRoom(SingleRoomStressSettings),
     MultiRoom(MultiRoomStressSettings),
+}
+
+impl Strategy {
+    pub fn unmuted_per_room(&self) -> u32 {
+        match self {
+            Strategy::SingleRoom(x) => x.unmuted,
+            Strategy::MultiRoom(x) => x.unmuted_per_room,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,10 +93,12 @@ pub struct SingleRoomStressSettings {
     #[serde(flatten)]
     pub authentication: AuthenticationSettings,
     pub participants: u32,
+    pub unmuted: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MultiRoomStressSettings {
     pub rooms: u32,
     pub participants_per_room: u32,
+    pub unmuted_per_room: u32,
 }

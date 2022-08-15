@@ -15,8 +15,11 @@ mod http;
 mod media;
 mod settings;
 mod signaling;
+mod status;
 
 fn main() -> Result<()> {
+    let status = status::init()?;
+
     // Initialize GStreamer
     gst::init()?;
 
@@ -29,11 +32,10 @@ fn main() -> Result<()> {
         move || {
             let result = tokio::runtime::Runtime::new()
                 .unwrap()
-                .block_on(async_main(main_loop.clone()));
+                .block_on(async_main(main_loop.clone(), status.clone()));
 
             if let Err(e) = result {
                 eprintln!("{e:?}");
-                std::process::exit(1);
             }
 
             main_loop.quit();
@@ -48,7 +50,7 @@ fn main() -> Result<()> {
 
 /// "actual" main function without the glib/gstreamer boilerplace.
 /// Run on the tokio runtime
-async fn async_main(main_loop: MainLoop) -> Result<()> {
+async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> Result<()> {
     // Load settings
     let settings = Settings::load("config.toml").context("Failed to load settings")?;
     let settings = Arc::new(settings);
@@ -59,7 +61,7 @@ async fn async_main(main_loop: MainLoop) -> Result<()> {
 
     match &settings.stress.strategy {
         Strategy::SingleRoom(stress_settings) => {
-            run_single_room(settings.clone(), stress_settings.clone(), pipeline).await?;
+            run_single_room(settings.clone(), status, stress_settings.clone(), pipeline).await?;
         }
         Strategy::MultiRoom(_) => todo!(),
     }
@@ -95,6 +97,7 @@ async fn request_ticket(
 /// Run the single-room stress test
 async fn run_single_room(
     settings: Arc<Settings>,
+    status: Arc<status::GlobalStatus>,
     stress_settings: SingleRoomStressSettings,
     publish_handle: MediaPipelineHandle,
 ) -> Result<()> {
@@ -105,6 +108,12 @@ async fn run_single_room(
     let mut join_handles = vec![];
 
     for task_id in 0..stress_settings.participants {
+        status
+            .participants
+            .lock()
+            .unwrap()
+            .push(status::ParticipantStatus::default());
+
         if let ms @ 1.. = settings.stress.join_delay_ms {
             sleep(Duration::from_millis(ms)).await;
         }
@@ -112,17 +121,18 @@ async fn run_single_room(
         let future = participant_task(
             settings.clone(),
             shutdown.subscribe(),
+            status.clone(),
             http_client.clone(),
             stress_settings.clone(),
             publish_handle.clone(),
-            task_id,
+            task_id as usize,
         );
 
         let handle = tokio::spawn(async move {
             let x = future.await;
 
             if let Err(e) = x {
-                println!("{e:?}");
+                eprintln!("{e:?}");
             }
         });
 
@@ -131,7 +141,7 @@ async fn run_single_room(
 
     tokio::signal::ctrl_c().await?;
 
-    shutdown.send(()).unwrap();
+    shutdown.send(()).ok();
 
     join_all(join_handles).await;
 
@@ -141,10 +151,11 @@ async fn run_single_room(
 async fn participant_task(
     settings: Arc<Settings>,
     shutdown: broadcast::Receiver<()>,
+    status: Arc<status::GlobalStatus>,
     http_client: reqwest::Client,
     stress_settings: SingleRoomStressSettings,
     publish_handle: MediaPipelineHandle,
-    task_id: u32,
+    task_id: usize,
 ) -> Result<()> {
     let ticket = request_ticket(
         &http_client,
@@ -156,7 +167,9 @@ async fn participant_task(
 
     let mut signaling = signaling::Signaling::connect(
         settings.clone(),
+        status.clone(),
         shutdown,
+        task_id,
         publish_handle,
         ticket,
         format!("StressTest{}", task_id),
@@ -172,6 +185,10 @@ async fn participant_task(
     .await;
 
     signaling.close().await?;
+
+    status.update_publish(task_id, |status| {
+        *status = Default::default();
+    });
 
     Ok(())
 }

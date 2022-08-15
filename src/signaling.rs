@@ -1,5 +1,6 @@
 use crate::media::{MediaPipelineHandle, MediaToSignalingMessage, Target};
 use crate::settings::Settings;
+use crate::status::GlobalStatus;
 use anyhow::{bail, Context, Result};
 use futures::{SinkExt, StreamExt};
 use rand::prelude::*;
@@ -8,7 +9,7 @@ use serde_json::json;
 use std::fmt::Display;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::{broadcast, mpsc};
@@ -21,13 +22,15 @@ use tt::{MaybeTlsStream, WebSocketStream};
 pub struct Signaling {
     settings: Arc<Settings>,
 
+    status: Arc<GlobalStatus>,
+
+    number: usize,
+
     /// Id of this Signaling connection in the conference
     participant_id: String,
 
     /// internal media ID (for the media pipeline)
     media_id: Option<u64>,
-
-    publish_started: Instant,
 
     /// Handle to the media pipeline
     media_handle: MediaPipelineHandle,
@@ -53,7 +56,9 @@ impl Signaling {
     /// Connect to the k3K controller with the given settings and parameters
     pub async fn connect(
         settings: Arc<Settings>,
+        status: Arc<GlobalStatus>,
         shutdown: broadcast::Receiver<()>,
+        number: usize,
         publish_handle: MediaPipelineHandle,
         ticket: String,
         display_name: String,
@@ -99,8 +104,6 @@ impl Signaling {
             bail!("unexpected message after join");
         };
 
-        println!("{participant_id}: Create publish",);
-
         // Prepare the publishing of media
         let publish_receiver = publish_handle.create_publish().await?;
 
@@ -108,8 +111,9 @@ impl Signaling {
 
         Ok(Self {
             settings,
+            status,
+            number,
             participant_id,
-            publish_started: Instant::now(),
             media_handle: publish_handle,
             media_id: None,
             media_receiver: publish_receiver,
@@ -153,12 +157,9 @@ impl Signaling {
                         let new = &self.participants[idx];
 
                         if old.publishes() && !new.publishes() {
-                            self.media_handle
-                                .remove_subscribe(
-                                    self.media_id.context("missing media_id")?,
-                                    old.id,
-                                )
-                                .await?;
+                            if let Some(id) = self.media_id {
+                                self.media_handle.remove_subscribe(id, old.id).await?;
+                            }
                         } else if new.publishes() && !old.publishes() {
                             subscribe_to(&mut self.websocket, &new.id).await?;
                         }
@@ -181,14 +182,13 @@ impl Signaling {
                         .iter()
                         .position(|p| p.id == participant.id)
                     {
+                        self.status.remove_subscribe(self.number, &participant.id);
                         self.participants.remove(idx);
-                        self.media_handle
-                            .remove_subscribe(
-                                self.media_id.context("missing media_id")?,
-                                participant.id,
-                            )
-                            .await?;
-
+                        if let Some(id) = self.media_id {
+                            self.media_handle
+                                .remove_subscribe(id, participant.id)
+                                .await?;
+                        }
                         self.change_page().await?;
                     }
                 }
@@ -211,22 +211,63 @@ impl Signaling {
                         self.media_handle
                             .receive_candidate(
                                 id,
-                                (candidate.source == self.participant_id).then(|| candidate.source),
+                                (candidate.source != self.participant_id).then(|| candidate.source),
                                 candidate.candidate.candidate,
                                 candidate.candidate.sdp_m_line_index,
                             )
                             .await?;
                     }
                 }
-                proto::MediaPayload::SdpEndOfCandidates(candidate) => {
+                proto::MediaPayload::SdpEndOfCandidates(source) => {
                     if let Some(id) = self.media_id {
                         self.media_handle
                             .receive_end_of_candidates(
                                 id,
-                                (candidate.source == self.participant_id).then(|| candidate.source),
+                                (source.source != self.participant_id).then(|| source.source),
                                 0,
                             )
                             .await?;
+                    }
+                }
+                proto::MediaPayload::WebRtcUp(source) => {
+                    if source.source == self.participant_id {
+                        self.status
+                            .update_publish(self.number, |status| status.webrtcup = true);
+
+                        let audio =
+                            (self.number as u32) < self.settings.stress.strategy.unmuted_per_room();
+
+                        send(
+                            &mut self.websocket,
+                            json!({
+                                "namespace": "media",
+                                "payload": {
+                                    "action": "publish_complete",
+                                    "media_session_type": "video",
+                                    "media_session_state": {
+                                        "audio": audio,
+                                        "video": true
+                                    }
+                                }
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        self.status
+                            .update_subscribe(self.number, &source.source, |status| {
+                                status.webrtcup = true
+                            });
+                    }
+                }
+                proto::MediaPayload::WebRtcDown(source) => {
+                    if source.source == self.participant_id {
+                        self.status
+                            .update_publish(self.number, |status| status.webrtcup = false);
+                    } else {
+                        self.status
+                            .update_subscribe(self.number, &source.source, |status| {
+                                status.webrtcup = false
+                            })
                     }
                 }
             },
@@ -286,12 +327,6 @@ impl Signaling {
                 ))
                 .await;
 
-                println!(
-                    "{}: Created WebRTC publish in {:?}",
-                    self.participant_id,
-                    self.publish_started.elapsed()
-                );
-
                 send(
                     &mut self.websocket,
                     json!({
@@ -305,6 +340,9 @@ impl Signaling {
                     }),
                 )
                 .await?;
+
+                self.status
+                    .update_publish(self.number, |status| status.created = true);
 
                 // For every publishing participant send subscribe request
                 for participant in self.participants.iter() {
@@ -342,8 +380,20 @@ impl Signaling {
             }
             MediaToSignalingMessage::EndOfCandidates(target) => {
                 let target_id = match &target {
-                    Target::Publish => &self.participant_id,
-                    Target::Subscribe(participant_id) => participant_id,
+                    Target::Publish => {
+                        self.status
+                            .update_publish(self.number, |status| status.completed = true);
+
+                        &self.participant_id
+                    }
+                    Target::Subscribe(participant_id) => {
+                        self.status
+                            .update_subscribe(self.number, participant_id, |status| {
+                                status.completed = true
+                            });
+
+                        participant_id
+                    }
                 };
 
                 send(
@@ -358,41 +408,16 @@ impl Signaling {
                     }),
                 )
                 .await?;
-
-                if let Target::Publish = target {
-                    println!(
-                        "{}: Publish complete in {:?}",
-                        self.participant_id,
-                        self.publish_started.elapsed()
-                    );
-
-                    send(
-                        &mut self.websocket,
-                        json!({
-                            "namespace": "media",
-                            "payload": {
-                                "action": "publish_complete",
-                                "media_session_type": "video",
-                                "media_session_state": {
-                                    "audio": true,
-                                    "video": true
-                                }
-                            }
-                        }),
-                    )
-                    .await?;
-                }
             }
             MediaToSignalingMessage::SubscriptionCreated {
                 participant_id,
                 answer,
             } => {
                 // Find index of this participant in our list
-                if let Some(idx) = self
-                    .participants
-                    .iter()
-                    .position(|p| p.id == participant_id)
-                {
+                if self.participants.iter().any(|p| p.id == participant_id) {
+                    self.status
+                        .add_subscribe(self.number, participant_id.clone());
+
                     // Send SDP answer to controller
                     send(
                         &mut self.websocket,
@@ -407,23 +432,36 @@ impl Signaling {
                         }),
                     )
                     .await?;
-
-                    // Check if we want a video feed of this participant, if not configure video
-                    // to not be sent anymore
-                    if !self.video_subscription_range.contains(&idx) {
-                        configure_subscription(
-                            &mut self.websocket,
-                            &participant_id,
-                            Some(false),
-                            None,
-                        )
-                        .await?;
-                    }
                 } else {
                     // Not found in our list, remove
                     self.media_handle
                         .remove_subscribe(self.media_id.unwrap(), participant_id)
                         .await?;
+                }
+            }
+            MediaToSignalingMessage::MediaReceived {
+                participant_id,
+                media_type: _,
+            } => {
+                if let Some(i) = self
+                    .participants
+                    .iter()
+                    .position(|x| x.id == participant_id)
+                {
+                    self.status
+                        .update_subscribe(self.number, &participant_id, |status| {
+                            status.webrtcup = true
+                        });
+
+                    // Check if we want a video feed of this participant, if not configure video
+                    // to not be sent anymore
+                    configure_subscription(
+                        &mut self.websocket,
+                        &participant_id,
+                        Some(self.video_subscription_range.contains(&i)),
+                        None,
+                    )
+                    .await?;
                 }
             }
         }
@@ -505,9 +543,7 @@ async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
             Some(Message::Text(data)) => {
                 return Ok(data);
             }
-            Some(msg) => {
-                eprintln!("ignored websocket message {msg:?}");
-            }
+            Some(_) => {}
             None => bail!("websocket connection closed"),
         }
     }
@@ -580,6 +616,15 @@ mod proto {
         SdpCandidate(SdpCandidate),
         #[serde(rename = "sdp_end_of_candidates")]
         SdpEndOfCandidates(SdpEndOfCandidates),
+
+        #[serde(rename = "webrtc_up")]
+        WebRtcUp(Source),
+        #[serde(rename = "webrtc_down")]
+        WebRtcDown(Source),
+    }
+    #[derive(Debug, Deserialize)]
+    pub struct Source {
+        pub source: String,
     }
 
     #[derive(Debug, Deserialize)]

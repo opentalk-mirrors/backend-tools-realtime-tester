@@ -15,6 +15,11 @@ access_token = ""
 video_width = 1280
 video_height = 720
 
+# The video pattern to display
+# See gstreamer docs for more all available patterns
+# https://gstreamer.freedesktop.org/documentation/videotestsrc/index.html?gi-language=c#GstVideoTestSrcPattern
+#video_pattern=ball
+
 # Deplay the participants joining
 #join_delay_ms = 0
 
@@ -23,8 +28,13 @@ video_height = 720
 # `single_room` will have this client join a single existing room.
 # when sing this strategy the fields `participants`, `authentication` must be specified
 strategy = "single_room"
+
 # Number or stress test client connections
 participants = 1
+
+# Number of participants which should have their microphone unmuted
+unmuted = 1
+
 # Authentication type.
 # Defines how this client joins the room. Must be `access_token` or `call_in`. See the section below for a `call_in` example.
 # When `access_token` is configured, make sure to set a valid `access_token` in the controller settings.
