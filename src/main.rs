@@ -2,14 +2,13 @@ use anyhow::{Context, Result};
 use futures::future::join_all;
 use glib::MainLoop;
 use gst::glib;
+use http::HttpClient;
 use media::MediaPipelineHandle;
-use reqwest::Client;
-use settings::{
-    AuthenticationSettings, ControllerSettings, Settings, SingleRoomStressSettings, Strategy,
-};
+use settings::Settings;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::{sync::broadcast, time::sleep};
+use tokio::sync::broadcast;
+use tokio::time::sleep;
 
 mod http;
 mod media;
@@ -18,6 +17,7 @@ mod signaling;
 mod status;
 
 fn main() -> Result<()> {
+    pretty_env_logger::init();
     let status = status::init()?;
 
     // Initialize GStreamer
@@ -55,95 +55,68 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     let settings = Settings::load("config.toml").context("Failed to load settings")?;
     let settings = Arc::new(settings);
 
+    let http_client = Arc::new(
+        HttpClient::discover(&settings)
+            .await
+            .context("Failed to create authenticated HTTP client")?,
+    );
+
     // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let pipeline =
+    let media_handle =
         MediaPipelineHandle::create_pipeline(main_loop.context(), settings.clone()).await;
 
-    match &settings.stress.strategy {
-        Strategy::SingleRoom(stress_settings) => {
-            run_single_room(settings.clone(), status, stress_settings.clone(), pipeline).await?;
-        }
-        Strategy::MultiRoom(_) => todo!(),
+    // Get existing rooms we could use
+    let mut rooms = if settings.stress.reuse_existing_rooms {
+        let mut rooms = http_client.get_rooms().await?;
+        rooms.truncate(settings.stress.rooms);
+        println!("Reusing rooms {:#?}", rooms);
+        rooms
+    } else {
+        vec![]
+    };
+
+    // Create more rooms if needed
+    while rooms.len() < settings.stress.rooms {
+        let new_room = http_client.create_room().await?;
+        println!("Created a new room {new_room}");
+        rooms.push(new_room);
     }
 
-    Ok(())
-}
-
-/// Get a ticket with the given settings and authentication method
-async fn request_ticket(
-    http_client: &Client,
-    controller_settings: &ControllerSettings,
-    authentication: &AuthenticationSettings,
-) -> Result<String> {
-    match authentication {
-        AuthenticationSettings::AccessToken(settings::Basic { room_id, room_pw }) => {
-            http::start_room_authorized(
-                http_client,
-                controller_settings,
-                room_id,
-                room_pw.as_deref(),
-            )
-            .await
-        }
-        AuthenticationSettings::CallIn(settings::CallIn {
-            call_in_id,
-            call_in_pw,
-        }) => {
-            http::start_room_call_in(http_client, controller_settings, call_in_id, call_in_pw).await
-        }
-    }
-}
-
-/// Run the single-room stress test
-async fn run_single_room(
-    settings: Arc<Settings>,
-    status: Arc<status::GlobalStatus>,
-    stress_settings: SingleRoomStressSettings,
-    publish_handle: MediaPipelineHandle,
-) -> Result<()> {
-    let http_client = reqwest::Client::new();
-
+    // Spawn tasks
     let (shutdown, _) = broadcast::channel(1);
 
-    let mut join_handles = vec![];
-
-    for task_id in 0..stress_settings.participants {
-        status
-            .participants
-            .lock()
-            .unwrap()
-            .push(status::ParticipantStatus::default());
-
-        if let ms @ 1.. = settings.stress.join_delay_ms {
-            sleep(Duration::from_millis(ms)).await;
-        }
-
-        let future = participant_task(
-            settings.clone(),
-            shutdown.subscribe(),
-            status.clone(),
-            http_client.clone(),
-            stress_settings.clone(),
-            publish_handle.clone(),
-            task_id as usize,
-        );
-
-        let handle = tokio::spawn(async move {
-            let x = future.await;
-
-            if let Err(e) = x {
-                eprintln!("{e:?}");
+    let mut running_tasks = vec![];
+    for (i, room) in rooms.iter().enumerate() {
+        for j in 0..settings.stress.participants_per_room {
+            if let ms @ 1.. = settings.stress.join_delay_ms {
+                sleep(Duration::from_millis(ms)).await;
             }
-        });
 
-        join_handles.push(handle);
+            let future = participant_task(
+                settings.clone(),
+                shutdown.subscribe(),
+                status.clone(),
+                http_client.clone(),
+                media_handle.clone(),
+                (i * settings.stress.participants_per_room) + j,
+                room.clone(),
+            );
+
+            let task = tokio::spawn(async move {
+                if let Err(e) = future.await {
+                    eprintln!("participant task failed {e:?}");
+                }
+            });
+
+            running_tasks.push(task);
+        }
     }
 
     tokio::signal::ctrl_c().await?;
 
     shutdown.send(()).ok();
 
-    join_all(join_handles).await;
+    join_all(running_tasks).await;
 
     Ok(())
 }
@@ -152,18 +125,15 @@ async fn participant_task(
     settings: Arc<Settings>,
     shutdown: broadcast::Receiver<()>,
     status: Arc<status::GlobalStatus>,
-    http_client: reqwest::Client,
-    stress_settings: SingleRoomStressSettings,
+    http_client: Arc<http::HttpClient>,
     publish_handle: MediaPipelineHandle,
     task_id: usize,
+    room: String,
 ) -> Result<()> {
-    let ticket = request_ticket(
-        &http_client,
-        &settings.controller,
-        &stress_settings.authentication,
-    )
-    .await
-    .context("Failed to get ticket")?;
+    let ticket = http_client
+        .start(&room)
+        .await
+        .context("Failed to retrieve ticket to room")?;
 
     let mut signaling = signaling::Signaling::connect(
         settings.clone(),

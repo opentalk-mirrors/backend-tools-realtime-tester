@@ -1,5 +1,4 @@
 use crate::settings::Settings;
-use crate::settings::Strategy;
 use anyhow::{Context, Result};
 use glib::MainContext;
 use gst::glib;
@@ -465,12 +464,9 @@ impl MediaPipeline {
                         None
                     });
 
-                    if let Strategy::SingleRoom(x) = &self.settings.stress.strategy {
-                        if self.clients.len() == x.participants as usize {
-                            // Resume pipeline
-                            self.pipeline.set_state(gst::State::Playing).unwrap();
-                        }
-                    } else {
+                    if self.clients.len()
+                        == self.settings.stress.rooms * self.settings.stress.participants_per_room
+                    {
                         // Resume pipeline
                         self.pipeline.set_state(gst::State::Playing).unwrap();
                     }

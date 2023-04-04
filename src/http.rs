@@ -1,100 +1,236 @@
-//! HTTP calls made by this library (except for websockets)
-
-use crate::settings::ControllerSettings;
+use crate::settings::Settings;
 use anyhow::{bail, Result};
-use reqwest::StatusCode;
-use reqwest::{header::AUTHORIZATION, Client};
-use serde::Deserialize;
-use serde_json::json;
+use core::fmt::Display;
+use openidconnect::reqwest::Error;
+use openidconnect::{
+    AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse, ResourceOwnerPassword,
+};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+use tokio::sync::RwLock;
+
+pub struct HttpClient {
+    client: reqwest::Client,
+    oidc: openidconnect::core::CoreClient,
+    access_token: RwLock<AccessToken>,
+
+    controller_domain: String,
+    controller_insecure: bool,
+}
+
+impl HttpClient {
+    pub async fn discover(settings: &Settings) -> Result<Self> {
+        let client = reqwest::Client::new();
+
+        let metadata = openidconnect::core::CoreProviderMetadata::discover_async(
+            settings.auth.issuer.clone(),
+            async_http_client(client.clone()),
+        )
+        .await?;
+
+        let oidc = openidconnect::core::CoreClient::from_provider_metadata(
+            metadata.clone(),
+            settings.auth.client_id.clone(),
+            Some(settings.auth.client_secret.clone()),
+            // None,
+        );
+
+        let response = oidc
+            .exchange_password(
+                &settings.auth.username,
+                &ResourceOwnerPassword::new(settings.auth.password.clone()),
+            )
+            .request_async(async_http_client(client.clone()))
+            .await?;
+
+        let this = Self {
+            client,
+            oidc,
+            access_token: RwLock::new(response.access_token().clone()),
+            controller_domain: settings.controller.domain.clone(),
+            controller_insecure: settings.controller.insecure,
+        };
+        this.login(response.access_token().secret()).await?;
+        Ok(this)
+    }
+
+    async fn login(&self, access_token: &str) -> Result<()> {
+        let url = self.make_controller_url("v1/auth/login");
+
+        self.client
+            .post(url)
+            .json(&serde_json::json!({ "id_token": access_token }))
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    async fn refresh_access_tokens(&self, invalid_token: AccessToken) -> Result<AccessToken> {
+        let mut token = self.access_token.write().await;
+
+        if token.secret() != invalid_token.secret() {
+            return Ok(token.clone());
+        }
+
+        let response = self
+            .oidc
+            .exchange_client_credentials()
+            .request_async(async_http_client(self.client.clone()))
+            .await?;
+
+        *token = response.access_token().clone();
+
+        self.login(token.secret()).await?;
+
+        Ok(response.access_token().clone())
+    }
+
+    /// Internal function to send a request by passing a closure which constructs the request to send
+    ///
+    /// Will try the request with the clients current token once and if the token has expired it will
+    /// refresh the token and try the request again once
+    async fn send_authorized(
+        &self,
+        build_req: impl Fn(&Client) -> RequestBuilder,
+    ) -> Result<Response> {
+        let token = self.access_token.read().await.clone();
+
+        let response = build_req(&self.client)
+            .bearer_auth(token.secret())
+            .send()
+            .await?;
+
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let token = self.refresh_access_tokens(token).await?;
+
+            let response = build_req(&self.client)
+                .bearer_auth(token.secret())
+                .send()
+                .await?;
+
+            Ok(response)
+        } else {
+            Ok(response)
+        }
+    }
+
+    /// Get a list ids of rooms that are accessible
+    pub async fn get_rooms(&self) -> Result<Vec<String>> {
+        let url = self.make_controller_url("v1/rooms");
+
+        let response = self.send_authorized(|client| client.get(&url)).await?;
+
+        if response.status().is_success() {
+            let rooms = response.json::<Vec<RoomResource>>().await?;
+
+            Ok(rooms.into_iter().map(|room| room.id).collect())
+        } else {
+            bail!(
+                "Unexpected status when trying to fetch all rooms, {}",
+                response.status()
+            );
+        }
+    }
+
+    // Create a room and return it's id
+    pub async fn create_room(&self) -> Result<String> {
+        let url = self.make_controller_url("v1/rooms");
+
+        let response = self
+            .send_authorized(|client| client.post(&url).json(&serde_json::json!({})))
+            .await?;
+
+        if response.status().is_success() {
+            let room = response.json::<RoomResource>().await?;
+
+            Ok(room.id)
+        } else {
+            bail!(
+                "Unexpected status when trying to create room, {}",
+                response.status()
+            );
+        }
+    }
+
+    /// Request a signaling ticket with the given DTMF digits `id` and `pin`
+    ///
+    /// The ticket is then used to establish a websocket connection
+    pub async fn start(&self, room: &str) -> Result<String> {
+        let url = self.make_controller_url(format!("v1/rooms/{room}/start"));
+
+        let response = self
+            .send_authorized(|client| client.post(&url).json(&serde_json::json!({})))
+            .await?;
+
+        if response.status().is_success() {
+            let response = response.json::<StartResponse>().await?;
+
+            Ok(response.ticket)
+        } else {
+            bail!("Unexpected status {}", response.status());
+        }
+    }
+
+    fn make_controller_url(&self, path: impl Display) -> String {
+        if self.controller_insecure {
+            format!("http://{}/{path}", self.controller_domain)
+        } else {
+            format!("https://{}/{path}", self.controller_domain)
+        }
+    }
+}
+
+/// Error returned by the `start` function when the given digits were incorrect
+#[derive(Debug, thiserror::Error)]
+#[error("given credentials were invalid")]
+pub struct InvalidCredentials;
+
+#[derive(Serialize)]
+struct StartRequest<'s> {
+    id: &'s str,
+    pin: &'s str,
+}
 
 #[derive(Deserialize)]
 struct StartResponse {
     ticket: String,
 }
 
-/// Request a signaling ticket with the given DTMF digits `sip_id` and `password`
-///
-/// The ticket is then used to establish a websocket connection
-pub async fn start_room_call_in(
-    client: &Client,
-    settings: &ControllerSettings,
-    call_in_id: &str,
-    call_in_pw: &str,
-) -> Result<String> {
-    let uri = if settings.insecure {
-        format!("http://{}/v1/rooms/sip/start", settings.domain)
-    } else {
-        format!("https://{}/v1/rooms/sip/start", settings.domain)
-    };
-
-    let response = client
-        .post(uri)
-        .json(&json!({
-            "sip_id": call_in_id,
-            "password": call_in_pw
-        }))
-        .send()
-        .await?;
-
-    if response.status() == StatusCode::UNAUTHORIZED {
-        bail!("InvalidCredentials");
-    }
-
-    if !response.status().is_success() {
-        bail!(
-            "Non-Success response from sip start endpoint: {:?}",
-            response
-        )
-    }
-
-    let body = response.bytes().await?;
-
-    let response: StartResponse = serde_json::from_slice(&body)?;
-
-    Ok(response.ticket)
+#[derive(Deserialize)]
+struct RoomResource {
+    id: String,
 }
 
-/// Get a ticket for the given room-id and password
-///
-/// Requires a valid access_token to be set
-pub async fn start_room_authorized(
-    client: &Client,
-    settings: &ControllerSettings,
-    room_id: &str,
-    password: Option<&str>,
-) -> Result<String> {
-    let access_token = match &settings.access_token {
-        Some(token) => token,
-        None => bail!("No access token configured"),
-    };
+fn async_http_client(
+    client: reqwest::Client,
+) -> impl Fn(
+    HttpRequest,
+) -> Pin<Box<dyn Future<Output = Result<HttpResponse, Error<reqwest::Error>>> + Send>> {
+    move |request| Box::pin(async_http_client_inner(client.clone(), request))
+}
 
-    let uri = if settings.insecure {
-        format!("http://{}/v1/rooms/{}/start", settings.domain, room_id,)
-    } else {
-        format!("https://{}/v1/rooms/{}/start", settings.domain, room_id,)
-    };
-
-    let response = client
-        .post(uri)
-        .header(AUTHORIZATION, format!("Bearer {}", access_token))
-        .json(&json!({
-            "password": password,
-            "breakout": null,
-            "resumption_token": null
-        }))
-        .send()
-        .await?;
-
-    if !response.status().is_success() {
-        bail!(
-            "Non-Success response from room start endpoint: {:?}",
-            response
-        )
+async fn async_http_client_inner(
+    client: reqwest::Client,
+    request: HttpRequest,
+) -> Result<HttpResponse, Error<reqwest::Error>> {
+    let mut request_builder = client
+        .request(request.method, request.url.as_str())
+        .body(request.body);
+    for (name, value) in &request.headers {
+        request_builder = request_builder.header(name.as_str(), value.as_bytes());
     }
+    let request = request_builder.build().map_err(Error::Reqwest)?;
 
-    let body = response.bytes().await?;
+    let response = client.execute(request).await.map_err(Error::Reqwest)?;
 
-    let response: StartResponse = serde_json::from_slice(&body)?;
-
-    Ok(response.ticket)
+    let status_code = response.status();
+    let headers = response.headers().to_owned();
+    let chunks = response.bytes().await.map_err(Error::Reqwest)?;
+    Ok(HttpResponse {
+        status_code,
+        headers,
+        body: chunks.to_vec(),
+    })
 }

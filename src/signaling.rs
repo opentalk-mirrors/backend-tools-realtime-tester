@@ -211,7 +211,8 @@ impl Signaling {
                         self.media_handle
                             .receive_candidate(
                                 id,
-                                (candidate.source != self.participant_id).then(|| candidate.source),
+                                (candidate.source != self.participant_id)
+                                    .then_some(candidate.source),
                                 candidate.candidate.candidate,
                                 candidate.candidate.sdp_m_line_index,
                             )
@@ -223,7 +224,7 @@ impl Signaling {
                         self.media_handle
                             .receive_end_of_candidates(
                                 id,
-                                (source.source != self.participant_id).then(|| source.source),
+                                (source.source != self.participant_id).then_some(source.source),
                                 0,
                             )
                             .await?;
@@ -234,8 +235,7 @@ impl Signaling {
                         self.status
                             .update_publish(self.number, |status| status.webrtcup = true);
 
-                        let audio =
-                            (self.number as u32) < self.settings.stress.strategy.unmuted_per_room();
+                        let audio = (self.number) < self.settings.stress.unmuted_per_room;
 
                         send(
                             &mut self.websocket,

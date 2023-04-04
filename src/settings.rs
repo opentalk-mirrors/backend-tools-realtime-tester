@@ -1,25 +1,36 @@
-use config::{Config, ConfigError, Environment, File};
+use config::{Config, ConfigError, Environment, File, FileFormat};
+use openidconnect::{ClientId, ClientSecret, IssuerUrl, ResourceOwnerUsername};
 use serde::Deserialize;
-use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
+    pub auth: AuthSettings,
     pub controller: ControllerSettings,
     pub stress: Stress,
 }
 
 impl Settings {
-    pub fn load<P: AsRef<Path>>(file_name: P) -> Result<Self, ConfigError> {
-        let mut cfg = Config::new();
-
-        cfg.merge(File::from(file_name.as_ref()))?;
-
-        let env = Environment::with_prefix("K3K_STRESS").separator("__");
-
-        cfg.merge(env)?;
-
-        cfg.try_into()
+    pub fn load(file_name: &str) -> Result<Self, ConfigError> {
+        Config::builder()
+            .add_source(File::new(file_name, FileFormat::Toml))
+            .add_source(
+                Environment::with_prefix("K3K_STRESS")
+                    .prefix_separator("_")
+                    .separator("__"),
+            )
+            .build()?
+            .try_deserialize()
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthSettings {
+    pub issuer: IssuerUrl,
+    pub client_id: ClientId,
+    pub client_secret: ClientSecret,
+
+    pub username: ResourceOwnerUsername,
+    pub password: String, //ResourceOwnerPassword, Deserialize not implemented for that password
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,18 +38,19 @@ pub struct ControllerSettings {
     pub domain: String,
     #[serde(default)]
     pub insecure: bool,
-    pub access_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Stress {
     #[serde(flatten)]
-    pub strategy: Strategy,
-
-    #[serde(flatten)]
     pub media: MediaSettings,
     #[serde(default)]
     pub join_delay_ms: u64,
+
+    pub rooms: usize,
+    pub reuse_existing_rooms: bool,
+    pub participants_per_room: usize,
+    pub unmuted_per_room: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,54 +63,4 @@ pub struct MediaSettings {
 
 fn default_video_pattern() -> String {
     "ball".into()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "strategy", rename_all = "snake_case")]
-pub enum Strategy {
-    SingleRoom(SingleRoomStressSettings),
-    MultiRoom(MultiRoomStressSettings),
-}
-
-impl Strategy {
-    pub fn unmuted_per_room(&self) -> u32 {
-        match self {
-            Strategy::SingleRoom(x) => x.unmuted,
-            Strategy::MultiRoom(x) => x.unmuted_per_room,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Basic {
-    pub room_id: String,
-    pub room_pw: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CallIn {
-    pub call_in_id: String,
-    pub call_in_pw: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "authentication", rename_all = "snake_case")]
-pub enum AuthenticationSettings {
-    AccessToken(Basic),
-    CallIn(CallIn),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SingleRoomStressSettings {
-    #[serde(flatten)]
-    pub authentication: AuthenticationSettings,
-    pub participants: u32,
-    pub unmuted: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MultiRoomStressSettings {
-    pub rooms: u32,
-    pub participants_per_room: u32,
-    pub unmuted_per_room: u32,
 }

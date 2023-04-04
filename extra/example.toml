@@ -5,9 +5,16 @@ domain = "localhost:8000"
 # Optional flag to use http/ws instead of their TLS counterparts
 #insecure = false
 
-# A users access_token.
-# Must be set when the `stress.authentication` is `access_token`, ignored otherwise
-access_token = ""
+[auth]
+# OIDC Credentials
+issuer = "https://example.org/auth/realms/OpenTalk"
+client_id = "StressTester"
+client_secret = "Abc123"
+
+# Direct access grant credentials
+# Login details of the user to use for the stress test
+username = "test"
+password = "test"
 
 # The stress test settings
 [stress]
@@ -23,37 +30,12 @@ video_height = 720
 # Deplay the participants joining
 #join_delay_ms = 0
 
-### single room basic join
-# The stress strategy. Must be `single_room` or `multi_room`.
-# `single_room` will have this client join a single existing room.
-# when sing this strategy the fields `participants`, `authentication` must be specified
-strategy = "single_room"
+# Amount of rooms to connect to
+rooms = 1
+# Check for existing rooms to use
+reuse_existing_rooms = true
 
-# Number or stress test client connections
-participants = 1
-
-# Number of participants which should have their microphone unmuted
-unmuted = 1
-
-# Authentication type.
-# Defines how this client joins the room. Must be `access_token` or `call_in`. See the section below for a `call_in` example.
-# When `access_token` is configured, make sure to set a valid `access_token` in the controller settings.
-# When `access_token`, the `room_id` field is requried. For a `call_in` example see the `single room call in` example
-authentication = "access_token"
-# The room that will be stress tested
-room_id = "00000000-0000-0000-0000-000000000000"
-# Password for the room
-# Must be specified if the room requires a password
-#room_pw = "secret"
-
-### single room call in
-#strategy = "single_room"
-#participants = 20
-# Authentication type
-# Defines how this client joins the room. Must be `access_token` or `call_in`. See the section above for a `access_token` example.
-# When `call_in` is configured, the `call_in_id` and `call_in_pw` fields are required.
-#authentication = "call_in"
-# The rooms call in id
-#call_in_id = "0123456789"
-# The rooms call in password
-#call_in_pw = "0123456789"
+# How many partitipants per room
+participants_per_room = 1
+# How many participants in a room should send audio
+unmuted_per_room = 1

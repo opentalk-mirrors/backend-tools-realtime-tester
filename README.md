@@ -11,6 +11,10 @@ See `extras/example.toml` for information about configuration.
 
 The configuration file must be placed in the `pwd` and be named `config.toml`.
 
+## Requirements
+
+Requires a OIDC Client with `Client Credentials` and `Direct Access Grant` enabled. Also the `x_grp` mapper must exist inside the `id_token` and `access_token` so they can be used to login to the controller.
+
 ## Building (Docker)
 
 ```

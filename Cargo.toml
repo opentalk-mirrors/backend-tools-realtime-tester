@@ -5,13 +5,16 @@ edition = "2021"
 
 
 [dependencies]
-gst = { package = "gstreamer", version = "0.18" }
-gst-sdp = { package = "gstreamer-sdp", version = "0.18" }
-gst-webrtc = { package = "gstreamer-webrtc", version = "0.18", features = [
+gst = { package = "gstreamer", version = "0.20" }
+gst-sdp = { package = "gstreamer-sdp", version = "0.20" }
+gst-webrtc = { package = "gstreamer-webrtc", version = "0.20", features = [
     "v1_20",
 ] }
 
+pretty_env_logger = "0.4"
+
 anyhow = "1"
+thiserror = "1"
 
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros"] }
 uuid = { version = "1", features = ["serde"] }
@@ -21,9 +24,11 @@ tt = { package = "tokio-tungstenite", version = "0.15", features = [
 ] }
 
 serde = { version = "1", features = ["derive"] }
-config = { version = "0.11", default-features = false, features = ["toml"] }
+config = { version = "0.13", default-features = false, features = ["toml"] }
 reqwest = { version = "0.11", features = ["json"] }
 futures = "0.3"
 serde_json = "1"
 
 rand = "0.8"
+
+openidconnect = "2"
