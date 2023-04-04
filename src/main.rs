@@ -88,6 +88,12 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     let mut running_tasks = vec![];
     for (i, room) in rooms.iter().enumerate() {
         for j in 0..settings.stress.participants_per_room {
+            status
+                .participants
+                .lock()
+                .unwrap()
+                .push(status::ParticipantStatus::default());
+
             if let ms @ 1.. = settings.stress.join_delay_ms {
                 sleep(Duration::from_millis(ms)).await;
             }
