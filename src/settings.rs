@@ -47,10 +47,17 @@ pub struct Stress {
     #[serde(default)]
     pub join_delay_ms: u64,
 
+    #[serde(default = "default_name_prefix")]
+    pub name_prefix: String,
+
     pub rooms: usize,
     pub reuse_existing_rooms: bool,
     pub participants_per_room: usize,
     pub unmuted_per_room: usize,
+}
+
+fn default_name_prefix() -> String {
+    "Stress Test Participant".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]

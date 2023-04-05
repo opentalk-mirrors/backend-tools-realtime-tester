@@ -4,9 +4,6 @@ GStreamer powered WebRTC stress/load test client
 
 This tool allows making a custom amount of connections (Websocket + WebRTC) to a configured K3K Controller.
 
-Currently it allows for joining a single room multiple times either via the SIP-Start endpoint or via an
-access token which must be set in the configuration file.
-
 See `extras/example.toml` for information about configuration.
 
 The configuration file must be placed in the `pwd` and be named `config.toml`.

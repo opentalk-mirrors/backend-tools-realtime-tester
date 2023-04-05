@@ -55,6 +55,8 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     let settings = Settings::load("config.toml").context("Failed to load settings")?;
     let settings = Arc::new(settings);
 
+    println!("{settings:?}");
+
     let http_client = Arc::new(
         HttpClient::discover(&settings)
             .await
@@ -148,7 +150,7 @@ async fn participant_task(
         task_id,
         publish_handle,
         ticket,
-        format!("StressTest{}", task_id),
+        format!("{}-{}", settings.stress.name_prefix, task_id),
     )
     .await
     .context("failed to connect to signaling")?;
