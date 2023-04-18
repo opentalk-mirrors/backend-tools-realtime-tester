@@ -74,7 +74,7 @@ impl Signaling {
         let request = Request::get(uri)
             .header(
                 SEC_WEBSOCKET_PROTOCOL,
-                format!("k3k-signaling-json-v1.0,ticket#{ticket}"),
+                format!("opentalk-signaling-json-v1.0,ticket#{ticket}"),
             )
             .body(())?;
 
