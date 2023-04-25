@@ -1,5 +1,5 @@
 ---
-image: git.opentalk.dev:5050/opentalk/rust:1.58.1-alpine
+image: git.opentalk.dev:5050/opentalk/backend/containers/rust:1.69.0-alpine
 
 stages:
   - lint
@@ -39,7 +39,7 @@ lint:clippy:
     - cargo clippy --all-features --tests -- --deny warnings
 
 lint:dependency_check:
-  image: git.opentalk.dev:5050/opentalk/cargo-deny:latest
+  image: git.opentalk.dev:5050/opentalk/backend/containers/cargo-deny:latest
   rules:
     - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
     - if: $CI_PIPELINE_SOURCE == 'schedule'
