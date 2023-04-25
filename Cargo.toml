@@ -2,7 +2,7 @@
 name = "k3k-stress"
 version = "0.1.0"
 edition = "2021"
-
+publish = false
 
 [dependencies]
 gst = { package = "gstreamer", version = "0.20" }
@@ -31,4 +31,4 @@ serde_json = "1"
 
 rand = "0.8"
 
-openidconnect = "2"
+openidconnect = "3"
