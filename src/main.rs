@@ -1,17 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use futures::future::join_all;
 use glib::MainLoop;
 use gst::glib;
 use http::HttpClient;
 use media::MediaPipelineHandle;
+use opentelemetry::Context;
 use settings::Settings;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 mod http;
 mod media;
+mod metrics;
 mod settings;
 mod signaling;
 mod status;
@@ -51,6 +53,8 @@ fn main() -> Result<()> {
 /// "actual" main function without the glib/gstreamer boilerplace.
 /// Run on the tokio runtime
 async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> Result<()> {
+    let metrics = metrics::start_http_server();
+
     // Load settings
     let settings = Settings::load("config.toml").context("Failed to load settings")?;
     let settings = Arc::new(settings);
@@ -64,8 +68,12 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     );
 
     // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let media_handle =
-        MediaPipelineHandle::create_pipeline(main_loop.context(), settings.clone()).await;
+    let media_handle = MediaPipelineHandle::create_pipeline(
+        main_loop.context(),
+        settings.clone(),
+        metrics.clone(),
+    )
+    .await;
 
     // Get existing rooms we could use
     let mut rooms = if settings.stress.reuse_existing_rooms {
@@ -104,6 +112,7 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
                 settings.clone(),
                 shutdown.subscribe(),
                 status.clone(),
+                metrics.clone(),
                 http_client.clone(),
                 media_handle.clone(),
                 (i * settings.stress.participants_per_room) + j,
@@ -129,23 +138,36 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn participant_task(
     settings: Arc<Settings>,
     shutdown: broadcast::Receiver<()>,
     status: Arc<status::GlobalStatus>,
+    metrics: Arc<metrics::Metrics>,
     http_client: Arc<http::HttpClient>,
     publish_handle: MediaPipelineHandle,
     task_id: usize,
     room: String,
 ) -> Result<()> {
+    let start = Instant::now();
+
     let ticket = http_client
         .start(&room)
         .await
         .context("Failed to retrieve ticket to room")?;
 
+    metrics.ticket_fetch_duration_secs.record(
+        &Context::current(),
+        start.elapsed().as_secs_f64(),
+        &[],
+    );
+
+    let start = Instant::now();
+
     let mut signaling = signaling::Signaling::connect(
         settings.clone(),
         status.clone(),
+        metrics.clone(),
         shutdown,
         task_id,
         publish_handle,
@@ -155,6 +177,14 @@ async fn participant_task(
     .await
     .context("failed to connect to signaling")?;
 
+    metrics.websocket_establish_secs.record(
+        &Context::current(),
+        start.elapsed().as_secs_f64(),
+        &[],
+    );
+
+    metrics.websockets_count.add(&Context::current(), 1, &[]);
+
     signaling.run().await?;
 
     sleep(Duration::from_millis(
@@ -163,6 +193,8 @@ async fn participant_task(
     .await;
 
     signaling.close().await?;
+
+    metrics.websockets_count.add(&Context::current(), -1, &[]);
 
     status.update_publish(task_id, |status| {
         *status = Default::default();

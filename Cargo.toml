@@ -32,3 +32,12 @@ serde_json = "1"
 rand = "0.8"
 
 openidconnect = "3"
+
+
+# Metrics
+opentelemetry-prometheus = "0.12"
+prometheus = "0.13"
+opentelemetry = { version = "0.19", default-features = false, features = [
+    "metrics",
+] }
+axum = "0.6"

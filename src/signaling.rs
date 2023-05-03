@@ -1,8 +1,10 @@
 use crate::media::{MediaPipelineHandle, MediaToSignalingMessage, Target};
+use crate::metrics::Metrics;
 use crate::settings::Settings;
 use crate::status::GlobalStatus;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context as _, Result};
 use futures::{SinkExt, StreamExt};
+use opentelemetry::Context;
 use rand::prelude::*;
 use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
 use serde_json::json;
@@ -23,6 +25,7 @@ pub struct Signaling {
     settings: Arc<Settings>,
 
     status: Arc<GlobalStatus>,
+    metrics: Arc<Metrics>,
 
     number: usize,
 
@@ -54,9 +57,11 @@ pub struct Signaling {
 
 impl Signaling {
     /// Connect to the k3K controller with the given settings and parameters
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         settings: Arc<Settings>,
         status: Arc<GlobalStatus>,
+        metrics: Arc<Metrics>,
         shutdown: broadcast::Receiver<()>,
         number: usize,
         publish_handle: MediaPipelineHandle,
@@ -112,6 +117,7 @@ impl Signaling {
         Ok(Self {
             settings,
             status,
+            metrics,
             number,
             participant_id,
             media_handle: publish_handle,
@@ -232,8 +238,16 @@ impl Signaling {
                 }
                 proto::MediaPayload::WebRtcUp(source) => {
                     if source.source == self.participant_id {
-                        self.status
-                            .update_publish(self.number, |status| status.webrtcup = true);
+                        self.status.update_publish(self.number, |status| {
+                            if !status.webrtcup {
+                                status.webrtcup = true;
+                                self.metrics.webrtc_publisher_webrtcup_count.add(
+                                    &Context::current(),
+                                    1,
+                                    &[],
+                                );
+                            }
+                        });
 
                         let audio = (self.number) < self.settings.stress.unmuted_per_room;
 
@@ -255,19 +269,41 @@ impl Signaling {
                     } else {
                         self.status
                             .update_subscribe(self.number, &source.source, |status| {
-                                status.webrtcup = true
+                                if !status.webrtcup {
+                                    status.webrtcup = true;
+                                    self.metrics.webrtc_subscriber_webrtcup_count.add(
+                                        &Context::current(),
+                                        1,
+                                        &[],
+                                    );
+                                }
                             });
                     }
                 }
                 proto::MediaPayload::WebRtcDown(source) => {
                     if source.source == self.participant_id {
-                        self.status
-                            .update_publish(self.number, |status| status.webrtcup = false);
+                        self.status.update_publish(self.number, |status| {
+                            if status.webrtcup {
+                                status.webrtcup = false;
+                                self.metrics.webrtc_publisher_webrtcup_count.add(
+                                    &Context::current(),
+                                    -1,
+                                    &[],
+                                );
+                            }
+                        });
                     } else {
                         self.status
                             .update_subscribe(self.number, &source.source, |status| {
-                                status.webrtcup = false
-                            })
+                                if status.webrtcup {
+                                    status.webrtcup = false;
+                                    self.metrics.webrtc_subscriber_webrtcup_count.add(
+                                        &Context::current(),
+                                        -1,
+                                        &[],
+                                    );
+                                }
+                            });
                     }
                 }
             },
@@ -344,6 +380,10 @@ impl Signaling {
                 self.status
                     .update_publish(self.number, |status| status.created = true);
 
+                self.metrics
+                    .webrtc_publisher_created_count
+                    .add(&Context::current(), 1, &[]);
+
                 // For every publishing participant send subscribe request
                 for participant in self.participants.iter() {
                     if participant.publishes() {
@@ -384,6 +424,12 @@ impl Signaling {
                         self.status
                             .update_publish(self.number, |status| status.completed = true);
 
+                        self.metrics.webrtc_publisher_completed_count.add(
+                            &Context::current(),
+                            1,
+                            &[],
+                        );
+
                         &self.participant_id
                     }
                     Target::Subscribe(participant_id) => {
@@ -391,6 +437,12 @@ impl Signaling {
                             .update_subscribe(self.number, participant_id, |status| {
                                 status.completed = true
                             });
+
+                        self.metrics.webrtc_subscriber_completed_count.add(
+                            &Context::current(),
+                            1,
+                            &[],
+                        );
 
                         participant_id
                     }
@@ -417,6 +469,10 @@ impl Signaling {
                 if self.participants.iter().any(|p| p.id == participant_id) {
                     self.status
                         .add_subscribe(self.number, participant_id.clone());
+
+                    self.metrics
+                        .webrtc_subscriber_created_count
+                        .add(&Context::current(), 1, &[]);
 
                     // Send SDP answer to controller
                     send(
@@ -452,6 +508,10 @@ impl Signaling {
                         .update_subscribe(self.number, &participant_id, |status| {
                             status.webrtcup = true
                         });
+
+                    self.metrics
+                        .webrtc_subscriber_webrtcup_count
+                        .add(&Context::current(), 1, &[]);
 
                     // Check if we want a video feed of this participant, if not configure video
                     // to not be sent anymore
