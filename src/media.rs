@@ -192,7 +192,6 @@ impl MediaPipelineHandle {
 
 /// The pipeline which runs on the glib runtime
 struct MediaPipeline {
-    settings: Arc<Settings>,
     metrics: Arc<Metrics>,
 
     next_client_id: u64,
@@ -237,8 +236,8 @@ impl MediaPipeline {
         // it contains 2 data generators for video and audio which are shared between all webrtcbin using a tee
         let pipeline = gst::parse_launch(
             &format!(r#"
-            videotestsrc is-live=true pattern={} ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee
-            audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee
+            videotestsrc is-live=true pattern={} ! video/x-raw,width={},height={} ! vp8enc ! tee name=video-tee allow-not-linked=true
+            audiotestsrc is-live=true volume=0.02 freq=300 ! opusenc ! tee name=audio-tee allow-not-linked=true
             "#, settings.stress.media.video_pattern, settings.stress.media.video_width, settings.stress.media.video_height),
         )
         .unwrap();
@@ -246,6 +245,8 @@ impl MediaPipeline {
         let pipeline = pipeline
             .downcast::<gst::Pipeline>()
             .expect("not a pipeline");
+
+        pipeline.set_state(gst::State::Playing).unwrap();
 
         let (tx, rx) = mpsc::unbounded_channel();
 
@@ -372,7 +373,6 @@ impl MediaPipeline {
         }
 
         let ret = Self {
-            settings,
             metrics,
             next_client_id: 0,
             clients: HashMap::new(),
@@ -603,12 +603,7 @@ impl MediaPipeline {
                     None
                 });
 
-                if self.clients.len()
-                    == self.settings.stress.rooms * self.settings.stress.participants_per_room
-                {
-                    // Resume pipeline
-                    self.pipeline.set_state(gst::State::Playing).unwrap();
-                }
+                bin.set_state(gst::State::Playing).unwrap();
             }
             Command::SendToSignalingTask(id, msg) => {
                 // Just forward the message to the appropriate task
