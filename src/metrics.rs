@@ -122,7 +122,7 @@ pub fn start_http_server() -> Arc<Metrics> {
 
     // run it with hyper on localhost:3000
     tokio::spawn(async move {
-        if let Err(e) = axum::Server::bind(&"0.0.0.0:8080".parse().unwrap())
+        if let Err(e) = axum::Server::bind(&"0.0.0.0:8808".parse().unwrap())
             .serve(app.into_make_service())
             .await
         {

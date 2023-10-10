@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::sleep;
-use tt::tungstenite::http::Request;
+use tt::tungstenite::client::IntoClientRequest;
 use tt::tungstenite::Message;
 use tt::{MaybeTlsStream, WebSocketStream};
 
@@ -76,12 +76,11 @@ impl Signaling {
         };
 
         // Build initial websocket HTTP request
-        let request = Request::get(uri)
-            .header(
-                SEC_WEBSOCKET_PROTOCOL,
-                format!("opentalk-signaling-json-v1.0,ticket#{ticket}"),
-            )
-            .body(())?;
+        let mut request = uri.into_client_request()?;
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            format!("opentalk-signaling-json-v1.0,ticket#{ticket}").try_into()?,
+        );
 
         // Connect using the request to the K3K-Controller
         let (mut websocket, _) = tt::connect_async(request).await?;

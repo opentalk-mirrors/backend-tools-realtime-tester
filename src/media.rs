@@ -1,8 +1,9 @@
 use crate::metrics::Metrics;
 use crate::settings::Settings;
 use anyhow::{Context as _, Result};
-use futures::StreamExt;
+use gst::bus::BusWatchGuard;
 use gst::glib;
+use gst::glib::ControlFlow;
 use gst::prelude::*;
 use gst::traits::{ElementExt, GstBinExt, PadExt};
 use gst::{Element, GhostPad, Pipeline};
@@ -200,6 +201,7 @@ struct MediaPipeline {
     clients: HashMap<u64, Client>,
 
     /// GStreamer pipeline in which all the magic happens
+    _watch_guard: BusWatchGuard,
     pipeline: Pipeline,
 
     /// Command receiver
@@ -249,16 +251,14 @@ impl MediaPipeline {
 
         let (tx, rx) = mpsc::unbounded_channel();
 
-        {
-            // Get the pipeline bus and register a watch
-            // The watch listens for all events on  the pipeline and sends commands back to our task
+        // Get the pipeline bus and register a watch
+        // The watch listens for all events on  the pipeline and sends commands back to our task
 
-            let bus = pipeline.bus().unwrap();
-            let tx = tx.clone();
-            let pipeline_weak = pipeline.downgrade();
-            bus.add_watch(move |_, msg| {
-                let do_continue = true;
-
+        let bus = pipeline.bus().unwrap();
+        let tx_clone = tx.clone();
+        let pipeline_weak = pipeline.downgrade();
+        let watch_guard = bus
+            .add_watch(move |_, msg| {
                 match msg.view() {
                     gst::MessageView::Latency(_) => {
                         if let Some(pipeline) = pipeline_weak.upgrade() {
@@ -300,11 +300,12 @@ impl MediaPipeline {
                                     value.get::<gst_webrtc::WebRTCICEGatheringState>().ok()
                                 }) {
                                     if value == gst_webrtc::WebRTCICEGatheringState::Complete {
-                                        tx.send(Command::SendToSignalingTask(
-                                            id,
-                                            MediaToSignalingMessage::EndOfCandidates(target),
-                                        ))
-                                        .unwrap();
+                                        tx_clone
+                                            .send(Command::SendToSignalingTask(
+                                                id,
+                                                MediaToSignalingMessage::EndOfCandidates(target),
+                                            ))
+                                            .unwrap();
                                     }
                                 }
                             }
@@ -314,39 +315,39 @@ impl MediaPipeline {
                         let src_element = if let Some(src_element) = event.src() {
                             src_element
                         } else {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         };
 
                         if !src_element.name().starts_with("debugspy") {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         }
 
                         let structure = if let Some(structure) = event.structure() {
                             structure
                         } else {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         };
 
                         let caps = if let Ok(caps) = structure.get::<gst::Caps>("caps") {
                             caps
                         } else {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         };
 
                         let caps = if let Some(caps) = caps.structure(0) {
                             caps
                         } else {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         };
 
                         if caps.name() != "application/x-rtp" {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         }
 
                         let media = if let Ok(media) = caps.get::<String>("media") {
                             media
                         } else {
-                            return Continue(do_continue);
+                            return ControlFlow::Continue;
                         };
 
                         if let Some((_, subscribe_name)) = src_element.name().split_once('-') {
@@ -359,28 +360,29 @@ impl MediaPipeline {
                             let id = id.parse::<u64>().unwrap();
                             let participant_id = split.next().unwrap();
 
-                            tx.send(Command::SendToSignalingTask(
-                                id,
-                                MediaToSignalingMessage::MediaReceived {
-                                    participant_id: participant_id.into(),
-                                    media_type: media,
-                                },
-                            ))
-                            .unwrap();
+                            tx_clone
+                                .send(Command::SendToSignalingTask(
+                                    id,
+                                    MediaToSignalingMessage::MediaReceived {
+                                        participant_id: participant_id.into(),
+                                        media_type: media,
+                                    },
+                                ))
+                                .unwrap();
                         }
                     }
                     _ => {}
                 }
 
-                Continue(do_continue)
+                ControlFlow::Continue
             })
             .unwrap();
-        }
 
         let ret = Self {
             metrics,
             next_client_id: 0,
             clients: HashMap::new(),
+            _watch_guard: watch_guard,
             pipeline,
             rx,
         };
@@ -389,11 +391,11 @@ impl MediaPipeline {
     }
 
     async fn run(mut self) {
-        let mut interval = glib::interval_stream(Duration::from_secs(1));
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tokio::select! {
-                _ = interval.next() => self.collect_metrics(),
+                _ = interval.tick() => self.collect_metrics(),
                 msg = self.rx.recv() => {
                     match msg {
                         Some(msg) => self.handle_msg(msg).await,
@@ -551,9 +553,15 @@ impl MediaPipeline {
 
                 // Add ghostpads to the bin which link to the payloader sinks
                 let audio_payloader_sink_ghost =
-                    GhostPad::with_target(None, &audio_payloader_sink).unwrap();
+                    GhostPad::builder_with_target(&audio_payloader_sink)
+                        .unwrap()
+                        .name("audio-sink")
+                        .build();
                 let video_payloader_sink_ghost =
-                    GhostPad::with_target(None, &video_payloader_sink).unwrap();
+                    GhostPad::builder_with_target(&video_payloader_sink)
+                        .unwrap()
+                        .name("video-sink")
+                        .build();
                 bin.add_pad(&audio_payloader_sink_ghost).unwrap();
                 bin.add_pad(&video_payloader_sink_ghost).unwrap();
 
