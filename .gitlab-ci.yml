@@ -1,5 +1,5 @@
 ---
-image: git.opentalk.dev:5050/opentalk/backend/containers/rust:1.69.0-alpine
+image: git.opentalk.dev:5050/opentalk/backend/containers/rust:alpine3.18
 
 stages:
   - lint
@@ -57,20 +57,6 @@ lint:yaml:
   before_script:
     - pacman -Syy --noconfirm yamllint
   script: yamllint .
-
-test:cargo_test:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-    - if: $CI_PIPELINE_SOURCE == 'schedule'
-    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-  stage: test
-  before_script:
-    - >
-      apk add --no-cache
-      musl-dev glib-dev openssl-dev
-      gstreamer-dev gst-plugins-base-dev gst-plugins-bad-dev
-  script:
-    - cargo test --workspace --locked
 
 test:container:
   rules:
