@@ -1,6 +1,5 @@
 use anyhow::{Context as _, Result};
 use futures::future::join_all;
-use glib::MainLoop;
 use gst::glib;
 use http::HttpClient;
 use media::MediaPipelineHandle;
@@ -34,7 +33,7 @@ fn main() -> Result<()> {
         move || {
             let result = tokio::runtime::Runtime::new()
                 .unwrap()
-                .block_on(async_main(main_loop.clone(), status.clone()));
+                .block_on(async_main(status.clone()));
 
             if let Err(e) = result {
                 eprintln!("{e:?}");
@@ -52,7 +51,7 @@ fn main() -> Result<()> {
 
 /// "actual" main function without the glib/gstreamer boilerplace.
 /// Run on the tokio runtime
-async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> Result<()> {
+async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
     let metrics = metrics::start_http_server();
 
     // Load settings
@@ -68,12 +67,8 @@ async fn async_main(main_loop: MainLoop, status: Arc<status::GlobalStatus>) -> R
     );
 
     // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let media_handle = MediaPipelineHandle::create_pipeline(
-        main_loop.context(),
-        settings.clone(),
-        metrics.clone(),
-    )
-    .await;
+    let media_handle =
+        MediaPipelineHandle::create_pipeline(settings.clone(), metrics.clone()).await;
 
     // Get existing rooms we could use
     let mut rooms = if settings.stress.reuse_existing_rooms {

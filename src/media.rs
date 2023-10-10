@@ -2,7 +2,6 @@ use crate::metrics::Metrics;
 use crate::settings::Settings;
 use anyhow::{Context as _, Result};
 use futures::StreamExt;
-use glib::MainContext;
 use gst::glib;
 use gst::prelude::*;
 use gst::traits::{ElementExt, GstBinExt, PadExt};
@@ -88,21 +87,21 @@ impl MediaPipelineHandle {
     /// Create a new pipeline and return Self
     ///
     /// The pipeline is being run on a glib task
-    pub async fn create_pipeline(
-        context: MainContext,
-        settings: Arc<Settings>,
-        metrics: Arc<Metrics>,
-    ) -> Self {
+    pub async fn create_pipeline(settings: Arc<Settings>, metrics: Arc<Metrics>) -> Self {
         // oneshot channel to notify when pipeline is created
         let (tx_created, rx_created) = oneshot::channel();
 
         // Spawn the actual pipeline task
-        context.spawn(async move {
+        std::thread::spawn(move || {
             let (tx, p) = MediaPipeline::new(settings, metrics);
             tx_created.send(tx).expect("create was cancelled");
 
             // Run the pipeline until the end!
-            p.run().await
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(p.run());
         });
 
         // Wait for pipeline creation
@@ -256,10 +255,16 @@ impl MediaPipeline {
 
             let bus = pipeline.bus().unwrap();
             let tx = tx.clone();
-            bus.add_watch_local(move |_, msg| {
+            let pipeline_weak = pipeline.downgrade();
+            bus.add_watch(move |_, msg| {
                 let do_continue = true;
 
                 match msg.view() {
+                    gst::MessageView::Latency(_) => {
+                        if let Some(pipeline) = pipeline_weak.upgrade() {
+                            let _ = pipeline.recalculate_latency();
+                        }
+                    }
                     gst::MessageView::PropertyNotify(property) => {
                         let (obj, name, value) = property.get();
 
@@ -471,7 +476,7 @@ impl MediaPipeline {
                         .get(field)
                         .map(|stats| {
                             let last_received: u64 = stats.get("packets-received").unwrap();
-                            let last_lost: u64 = stats.get("packets-lost").unwrap();
+                            let last_lost: i64 = stats.get("packets-lost").unwrap();
 
                             (last_received, last_lost)
                         })
@@ -480,7 +485,7 @@ impl MediaPipeline {
                     let stats: gst::Structure = stats.get(field).unwrap();
 
                     let received: u64 = stats.get("packets-received").unwrap();
-                    let lost: u64 = stats.get("packets-lost").unwrap();
+                    let lost: i64 = stats.get("packets-lost").unwrap();
 
                     last_stats.insert(field.into(), stats);
 

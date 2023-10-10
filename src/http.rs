@@ -1,5 +1,5 @@
 use crate::settings::Settings;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use core::fmt::Display;
 use openidconnect::reqwest::Error;
 use openidconnect::{
@@ -9,9 +9,11 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 pub struct HttpClient {
+    settings: Arc<Settings>,
     client: reqwest::Client,
     oidc: openidconnect::core::CoreClient,
     access_token: RwLock<AccessToken>,
@@ -21,14 +23,15 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub async fn discover(settings: &Settings) -> Result<Self> {
+    pub async fn discover(settings: &Arc<Settings>) -> Result<Self> {
         let client = reqwest::Client::new();
 
         let metadata = openidconnect::core::CoreProviderMetadata::discover_async(
             settings.auth.issuer.clone(),
             async_http_client(client.clone()),
         )
-        .await?;
+        .await
+        .context("Failed to discover issuer metadata")?;
 
         let oidc = openidconnect::core::CoreClient::from_provider_metadata(
             metadata.clone(),
@@ -43,16 +46,22 @@ impl HttpClient {
                 &ResourceOwnerPassword::new(settings.auth.password.clone()),
             )
             .request_async(async_http_client(client.clone()))
-            .await?;
+            .await
+            .context("Failed to fetch access token using direct access grant")?;
 
         let this = Self {
+            settings: settings.clone(),
             client,
             oidc,
             access_token: RwLock::new(response.access_token().clone()),
             controller_domain: settings.controller.domain.clone(),
             controller_insecure: settings.controller.insecure,
         };
-        this.login(response.access_token().secret()).await?;
+
+        this.login(response.access_token().secret())
+            .await
+            .context("Failed to login to controller")?;
+
         Ok(this)
     }
 
@@ -76,13 +85,19 @@ impl HttpClient {
 
         let response = self
             .oidc
-            .exchange_client_credentials()
+            .exchange_password(
+                &self.settings.auth.username,
+                &ResourceOwnerPassword::new(self.settings.auth.password.clone()),
+            )
             .request_async(async_http_client(self.client.clone()))
-            .await?;
+            .await
+            .context("Failed to fetch access token using direct access grant while refreshing access token")?;
 
         *token = response.access_token().clone();
 
-        self.login(token.secret()).await?;
+        self.login(token.secret())
+            .await
+            .context("Failed to login after refreshing access token")?;
 
         Ok(response.access_token().clone())
     }
@@ -128,8 +143,9 @@ impl HttpClient {
             Ok(rooms.into_iter().map(|room| room.id).collect())
         } else {
             bail!(
-                "Unexpected status when trying to fetch all rooms, {}",
-                response.status()
+                "Unexpected status when trying to fetch all rooms, {}\n{:?}",
+                response.status(),
+                response.json::<serde_json::Value>().await,
             );
         }
     }

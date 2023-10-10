@@ -307,6 +307,21 @@ impl Signaling {
                     }
                 }
             },
+            proto::Payload::Recording { payload } => {
+                if let proto::RecordingPayload::Started = payload {
+                    send(
+                        &mut self.websocket,
+                        json!({
+                            "namespace": "recording",
+                            "payload": {
+                                "action": "set_consent",
+                                "consent": true,
+                            }
+                        }),
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(())
     }
@@ -662,6 +677,8 @@ mod proto {
         Control { payload: ControlPayload },
         #[serde(rename = "media")]
         Media { payload: MediaPayload },
+        #[serde(rename = "recording")]
+        Recording { payload: RecordingPayload },
     }
 
     #[derive(Debug, Deserialize)]
@@ -759,5 +776,13 @@ mod proto {
     pub struct MediaSessionState {
         pub video: bool,
         pub audio: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "message", rename_all = "snake_case")]
+    pub enum RecordingPayload {
+        Started,
+        Stopped,
+        Error,
     }
 }
