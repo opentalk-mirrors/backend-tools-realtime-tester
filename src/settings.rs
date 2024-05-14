@@ -53,11 +53,14 @@ pub struct Stress {
     pub rooms: usize,
     pub reuse_existing_rooms: bool,
     pub participants_per_room: usize,
+    pub unmuted_per_room: usize,
 
     #[serde(default)]
     pub without_media: bool,
-
-    pub unmuted_per_room: usize,
+    #[serde(default)]
+    pub chat_message_delta_secs: Option<u32>,
+    #[serde(default)]
+    pub chat_message_jitter: f32,
 }
 
 fn default_name_prefix() -> String {
