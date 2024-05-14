@@ -130,7 +130,7 @@ impl DrawThread {
             let current_state = self.status.participants.lock().unwrap();
 
             if last_state != *current_state {
-                last_state = current_state.clone();
+                last_state.clone_from(&current_state);
             } else if last_write.elapsed() < Duration::from_secs(30) {
                 continue;
             }

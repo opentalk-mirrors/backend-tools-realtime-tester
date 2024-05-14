@@ -786,9 +786,7 @@ fn webrtcbin_on_negotiation_needed(
     tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
 ) -> impl Fn(&[glib::Value]) -> Option<glib::Value> {
     move |_| {
-        let Some(webrtcbin) = webrtcbin.upgrade() else {
-            return None;
-        };
+        let webrtcbin = webrtcbin.upgrade()?;
 
         // Create the callback which is called when create-offer is completed
         let on_create_offer = {

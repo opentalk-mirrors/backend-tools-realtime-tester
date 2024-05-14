@@ -6,7 +6,7 @@ use openidconnect::{
     AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse, ResourceOwnerPassword,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -202,12 +202,6 @@ impl HttpClient {
 #[derive(Debug, thiserror::Error)]
 #[error("given credentials were invalid")]
 pub struct InvalidCredentials;
-
-#[derive(Serialize)]
-struct StartRequest<'s> {
-    id: &'s str,
-    pin: &'s str,
-}
 
 #[derive(Deserialize)]
 struct StartResponse {
