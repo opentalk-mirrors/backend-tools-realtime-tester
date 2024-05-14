@@ -9,6 +9,7 @@ use rand::prelude::*;
 use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
 use serde_json::json;
 use std::fmt::Display;
+use std::future::pending;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +40,7 @@ pub struct Signaling {
     media_handle: MediaPipelineHandle,
 
     /// channel receiver which will contain events sent from the media task
-    media_receiver: mpsc::UnboundedReceiver<MediaToSignalingMessage>,
+    media_receiver: Option<mpsc::UnboundedReceiver<MediaToSignalingMessage>>,
 
     /// Websocket connection
     websocket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -109,7 +110,11 @@ impl Signaling {
         };
 
         // Prepare the publishing of media
-        let publish_receiver = publish_handle.create_publish().await?;
+        let media_receiver = if settings.stress.without_media {
+            None
+        } else {
+            Some(publish_handle.create_publish().await?)
+        };
 
         let video_subscription_range = random_page_range(participants.len());
 
@@ -121,7 +126,7 @@ impl Signaling {
             participant_id,
             media_handle: publish_handle,
             media_id: None,
-            media_receiver: publish_receiver,
+            media_receiver,
             participants,
             websocket,
             video_subscription_range,
@@ -131,6 +136,15 @@ impl Signaling {
 
     /// Run the signaling task until terminated via the shutdown signal
     pub async fn run(&mut self) -> Result<()> {
+        async fn recv_media_message(
+            recv: &mut Option<mpsc::UnboundedReceiver<MediaToSignalingMessage>>,
+        ) -> Option<MediaToSignalingMessage> {
+            match recv {
+                Some(recv) => recv.recv().await,
+                None => pending().await,
+            }
+        }
+
         loop {
             select! {
                 msg = recv_payload(&mut self.websocket) => {
@@ -138,7 +152,7 @@ impl Signaling {
 
                     self.handle_websocket_msg(msg).await?;
                 }
-                msg = self.media_receiver.recv() => {
+                msg = recv_media_message(&mut self.media_receiver) => {
                     self.handle_media_task_msg(msg.unwrap()).await?
                 }
                 _ = self.shutdown.recv() => {

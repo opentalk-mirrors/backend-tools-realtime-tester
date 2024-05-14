@@ -53,6 +53,10 @@ pub struct Stress {
     pub rooms: usize,
     pub reuse_existing_rooms: bool,
     pub participants_per_room: usize,
+
+    #[serde(default)]
+    pub without_media: bool,
+
     pub unmuted_per_room: usize,
 }
 

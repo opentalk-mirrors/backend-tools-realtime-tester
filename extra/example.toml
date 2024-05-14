@@ -37,5 +37,9 @@ reuse_existing_rooms = true
 
 # How many partitipants per room
 participants_per_room = 1
+
+# Should webrtc be used
+without_media = false
+
 # How many participants in a room should send audio
 unmuted_per_room = 1
