@@ -6,7 +6,7 @@ use openidconnect::{
     AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse, ResourceOwnerPassword,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -72,7 +72,9 @@ impl HttpClient {
             .post(url)
             .json(&serde_json::json!({ "id_token": access_token }))
             .send()
-            .await?;
+            .await
+            .context("Failed to login")?;
+
         Ok(())
     }
 
@@ -133,21 +135,44 @@ impl HttpClient {
 
     /// Get a list ids of rooms that are accessible
     pub async fn get_rooms(&self) -> Result<Vec<String>> {
+        const PER_PAGE: i64 = 25;
+
         let url = self.make_controller_url("v1/rooms");
 
-        let response = self.send_authorized(|client| client.get(&url)).await?;
+        let mut ret = Vec::new();
 
-        if response.status().is_success() {
-            let rooms = response.json::<Vec<RoomResource>>().await?;
+        // Check 100 pages at most
+        for page in 1..=100 {
+            let response = self
+                .send_authorized(|client| {
+                    client.get(&url).query(&PaginationQuery {
+                        per_page: PER_PAGE,
+                        page,
+                    })
+                })
+                .await?;
 
-            Ok(rooms.into_iter().map(|room| room.id).collect())
-        } else {
-            bail!(
-                "Unexpected status when trying to fetch all rooms, {}\n{:?}",
-                response.status(),
-                response.json::<serde_json::Value>().await,
-            );
+            if response.status().is_success() {
+                let rooms = response.json::<Vec<RoomResource>>().await?;
+
+                let rooms_len = rooms.len();
+
+                ret.extend(rooms.into_iter().map(|room| room.id));
+
+                // Getting fewer results than requested, must be last page
+                if (rooms_len as i64) < PER_PAGE {
+                    break;
+                }
+            } else {
+                bail!(
+                    "Unexpected status when trying to fetch all rooms, {}\n{:?}",
+                    response.status(),
+                    response.json::<serde_json::Value>().await,
+                );
+            }
         }
+
+        Ok(ret)
     }
 
     // Create a room and return it's id
@@ -211,6 +236,12 @@ struct StartResponse {
 #[derive(Deserialize)]
 struct RoomResource {
     id: String,
+}
+
+#[derive(Serialize)]
+struct PaginationQuery {
+    per_page: i64,
+    page: i64,
 }
 
 fn async_http_client(

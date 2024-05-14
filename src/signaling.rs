@@ -598,7 +598,7 @@ fn calculate_next_chat_message_delta(
     if let Some(secs) = settings.stress.chat_message_delta_secs {
         let secs = secs as f32;
 
-        let jitter = settings.stress.chat_message_jitter;
+        let jitter = settings.stress.chat_message_jitter.max(0.01);
         let jitter = rand::thread_rng().gen_range((1.0 - jitter)..(1.0 + jitter));
 
         Box::pin(sleep(Duration::from_secs((secs * jitter) as u64)))

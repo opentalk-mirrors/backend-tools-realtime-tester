@@ -66,6 +66,8 @@ async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
             .context("Failed to create authenticated HTTP client")?,
     );
 
+    println!("Created HTTP client");
+
     // Create a gstreamer pipeline used for the publishing on the glib runtime
     let media_handle =
         MediaPipelineHandle::create_pipeline(settings.clone(), metrics.clone()).await;
