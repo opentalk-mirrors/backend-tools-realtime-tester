@@ -41,5 +41,11 @@ participants_per_room = 1
 # Should webrtc be used
 without_media = false
 
+# Optional, if chat messages per participant should be and how often
+#chat_message_delta_secs = 10
+
+# How much random jitter to introduce in between sending chat messages
+#chat_message_jitter = 0.1
+
 # How many participants in a room should send audio
 unmuted_per_room = 1
