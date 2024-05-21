@@ -1,8 +1,8 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{fmt, thread};
 
 #[derive(Default)]
 pub struct GlobalStatus {
@@ -50,45 +50,13 @@ impl GlobalStatus {
 
 #[derive(Default, Clone, PartialEq)]
 pub struct ParticipantStatus {
+    pub connected: bool,
+    pub joined: bool,
+
+    pub error: bool,
+
     pub publish_status: WebRtcStatus,
     pub subscribe_status: HashMap<String, WebRtcStatus>,
-}
-
-impl fmt::Display for ParticipantStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "publish: {}/{}/{} ",
-            if self.publish_status.created { 1 } else { 0 },
-            if self.publish_status.completed { 1 } else { 0 },
-            if self.publish_status.webrtcup { 1 } else { 0 }
-        )?;
-
-        let created = self
-            .subscribe_status
-            .iter()
-            .filter(|(_, x)| x.created)
-            .count();
-        let completed = self
-            .subscribe_status
-            .iter()
-            .filter(|(_, x)| x.completed)
-            .count();
-        let webrtcup = self
-            .subscribe_status
-            .iter()
-            .filter(|(_, x)| x.webrtcup)
-            .count();
-
-        writeln!(
-            f,
-            "subscriptions: status={}/{}/{} len={}",
-            created,
-            completed,
-            webrtcup,
-            self.subscribe_status.len()
-        )
-    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -119,7 +87,7 @@ impl DrawThread {
         thread::spawn(|| self.run())
     }
 
-    fn run(self) {
+    fn run(self) -> ! {
         let mut last_state = self.status.participants.lock().unwrap().clone();
 
         let mut last_write = Instant::now();
@@ -139,12 +107,47 @@ impl DrawThread {
 
             last_write = Instant::now();
 
-            let participants: String = last_state
-                .iter()
-                .map(|participants| participants.to_string())
-                .collect();
+            let mut participant_error = 0;
 
-            println!("Status update:\n{participants}");
+            let mut active_websocket_connections = 0;
+            let mut rooms_joined = 0;
+            let mut active_webrtc_publish = 0;
+            let mut active_webrtc_subscriptions = 0;
+
+            for p in &last_state {
+                if p.error {
+                    participant_error += 1;
+                    continue;
+                }
+
+                if p.connected {
+                    active_websocket_connections += 1;
+                }
+
+                if p.joined {
+                    rooms_joined += 1;
+                }
+
+                if p.publish_status.webrtcup {
+                    active_webrtc_publish += 1;
+                }
+
+                for sub in p.subscribe_status.values() {
+                    if sub.webrtcup {
+                        active_webrtc_subscriptions += 1;
+                    }
+                }
+            }
+
+            println!(
+                "Status update\n\
+                      Participants error'd:    {participant_error}\n\
+                      Websocket connections:   {active_websocket_connections}\n\
+                      Room joined:             {rooms_joined}\n\
+                      WebRTC publish up:       {active_webrtc_publish}\n\
+                      WebRTC subscriptions up: {active_webrtc_subscriptions}\n\
+            "
+            );
         }
     }
 }

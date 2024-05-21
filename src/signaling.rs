@@ -89,6 +89,8 @@ impl Signaling {
         // Connect using the request to the K3K-Controller
         let (mut websocket, _) = tt::connect_async(request).await?;
 
+        status.participants.lock().unwrap()[number].connected = true;
+
         // Send the join message
         send(
             &mut websocket,
@@ -111,6 +113,8 @@ impl Signaling {
         } else {
             bail!("unexpected message after join");
         };
+
+        status.participants.lock().unwrap()[number].joined = true;
 
         // Prepare the publishing of media
         let media_receiver = if settings.stress.without_media {

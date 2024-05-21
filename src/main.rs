@@ -105,6 +105,7 @@ async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
                 sleep(Duration::from_millis(ms)).await;
             }
 
+            let number = (i * settings.stress.participants_per_room) + j;
             let future = participant_task(
                 settings.clone(),
                 shutdown.subscribe(),
@@ -112,12 +113,14 @@ async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
                 metrics.clone(),
                 http_client.clone(),
                 media_handle.clone(),
-                (i * settings.stress.participants_per_room) + j,
+                number,
                 room.clone(),
             );
 
+            let status = status.clone();
             let task = tokio::spawn(async move {
                 if let Err(e) = future.await {
+                    status.participants.lock().unwrap()[number].error = true;
                     eprintln!("participant task failed {e:?}");
                 }
             });
