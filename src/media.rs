@@ -148,7 +148,7 @@ impl MediaPipelineHandle {
                 mlineindex,
             ))
             .ok()
-            .context("failed to send WebRtcReceiveAnswer message")
+            .context("failed to send WebRtcReceiveCandidate message")
     }
 
     /// Send a SDP answer to a publish webrtc connection

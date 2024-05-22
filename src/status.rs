@@ -111,8 +111,14 @@ impl DrawThread {
 
             let mut active_websocket_connections = 0;
             let mut rooms_joined = 0;
-            let mut active_webrtc_publish = 0;
-            let mut active_webrtc_subscriptions = 0;
+
+            let mut webrtc_publish_created = 0;
+            let mut webrtc_publish_completed = 0;
+            let mut webrtc_publish_up = 0;
+
+            let mut webrtc_subscription_created = 0;
+            let mut webrtc_subscription_completed = 0;
+            let mut webrtc_subscription_up = 0;
 
             for p in &last_state {
                 if p.error {
@@ -128,24 +134,44 @@ impl DrawThread {
                     rooms_joined += 1;
                 }
 
+                if p.publish_status.created {
+                    webrtc_publish_created += 1;
+                }
+
+                if p.publish_status.completed {
+                    webrtc_publish_completed += 1;
+                }
+
                 if p.publish_status.webrtcup {
-                    active_webrtc_publish += 1;
+                    webrtc_publish_up += 1;
                 }
 
                 for sub in p.subscribe_status.values() {
+                    if sub.created {
+                        webrtc_subscription_created += 1;
+                    }
+
+                    if sub.completed {
+                        webrtc_subscription_completed += 1;
+                    }
+
                     if sub.webrtcup {
-                        active_webrtc_subscriptions += 1;
+                        webrtc_subscription_up += 1;
                     }
                 }
             }
 
             println!(
                 "Status update\n\
-                      Participants error'd:    {participant_error}\n\
-                      Websocket connections:   {active_websocket_connections}\n\
-                      Room joined:             {rooms_joined}\n\
-                      WebRTC publish up:       {active_webrtc_publish}\n\
-                      WebRTC subscriptions up: {active_webrtc_subscriptions}\n\
+                      Participants error'd:     {participant_error}\n\
+                      Websocket connections:    {active_websocket_connections}\n\
+                      Room joined:              {rooms_joined}\n\
+                      WebRTC publish created:   {webrtc_publish_created}\n\
+                      WebRTC publish completed: {webrtc_publish_completed}\n\
+                      WebRTC publish up:        {webrtc_publish_up}\n\
+                      WebRTC subscriptions up:  {webrtc_subscription_created}\n\
+                      WebRTC subscriptions up:  {webrtc_subscription_completed}\n\
+                      WebRTC subscriptions up:  {webrtc_subscription_up}\n\
             "
             );
         }
