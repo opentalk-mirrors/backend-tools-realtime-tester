@@ -4,8 +4,8 @@ use anyhow::{Context as _, Result};
 use gst::bus::BusWatchGuard;
 use gst::glib::ControlFlow;
 use gst::glib::{self, WeakRef};
-use gst::prelude::*;
 use gst::traits::{ElementExt, GstBinExt, PadExt};
+use gst::{prelude::*, ClockTime, SystemClock};
 use gst::{Element, GhostPad, Pipeline};
 use opentelemetry::Context;
 use std::collections::HashMap;
@@ -246,6 +246,11 @@ impl MediaPipeline {
         let pipeline = pipeline
             .downcast::<gst::Pipeline>()
             .expect("not a pipeline");
+
+        let system_clock = SystemClock::obtain();
+        pipeline.use_clock(Some(&system_clock));
+        pipeline.set_base_time(ClockTime::ZERO);
+        pipeline.set_start_time(None);
 
         pipeline.set_state(gst::State::Playing).unwrap();
 
