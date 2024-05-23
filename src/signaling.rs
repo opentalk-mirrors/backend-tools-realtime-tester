@@ -1,26 +1,28 @@
-use crate::media::{MediaPipeline, MediaToSignalingMessage, Target};
-use crate::metrics::Metrics;
-use crate::settings::Settings;
-use crate::status::GlobalStatus;
+use std::{fmt::Display, future::pending, ops::Range, pin::Pin, sync::Arc, time::Duration};
+
 use anyhow::{bail, Context as _, Result};
 use futures::{Future, SinkExt, StreamExt};
 use opentelemetry::Context;
 use rand::prelude::*;
 use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
 use serde_json::json;
-use std::fmt::Display;
-use std::future::pending;
-use std::ops::Range;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio::select;
-use tokio::sync::{broadcast, mpsc};
-use tokio::time::sleep;
-use tt::tungstenite::client::IntoClientRequest;
-use tt::tungstenite::Message;
-use tt::{MaybeTlsStream, WebSocketStream};
+use tokio::{
+    net::TcpStream,
+    select,
+    sync::{broadcast, mpsc},
+    time::sleep,
+};
+use tt::{
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+use crate::{
+    media::{MediaPipeline, MediaToSignalingMessage, Target},
+    metrics::Metrics,
+    settings::Settings,
+    status::GlobalStatus,
+};
 
 /// Signaling to the K3K-Controller
 pub struct Signaling {

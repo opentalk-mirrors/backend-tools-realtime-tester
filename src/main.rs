@@ -1,12 +1,14 @@
+use std::{sync::Arc, time::Duration};
+
 use anyhow::{Context as _, Result};
 use futures::future::join_all;
 use http::HttpClient;
 use opentelemetry::Context;
 use settings::Settings;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::broadcast;
-use tokio::time::{sleep, Instant};
+use tokio::{
+    sync::broadcast,
+    time::{sleep, Instant},
+};
 
 mod http;
 mod media;
@@ -162,9 +164,7 @@ async fn participant_task(
 
     metrics.websockets_count.add(&Context::current(), -1, &[]);
 
-    status.update_publish(task_id, |status| {
-        *status = Default::default();
-    });
+    status.participants.lock().unwrap()[task_id].joined = false;
 
     Ok(())
 }

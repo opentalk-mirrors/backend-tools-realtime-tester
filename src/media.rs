@@ -1,41 +1,44 @@
-use crate::metrics::Metrics;
-use crate::settings::Settings;
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{Arc, OnceLock},
+    time::{Duration, SystemTime},
+};
+
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use std::collections::HashMap;
-use std::io::Cursor;
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::Duration;
-use std::time::SystemTime;
-use tokio::sync::mpsc;
-use tokio::sync::Notify;
-use tokio::time::interval;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::media_engine::MIME_TYPE_OPUS;
-use webrtc::api::media_engine::MIME_TYPE_VP8;
-use webrtc::api::APIBuilder;
-use webrtc::api::API;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-use webrtc::ice_transport::ice_credential_type::RTCIceCredentialType;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::io::ivf_reader::IVFReader;
-use webrtc::media::io::ogg_reader::OggReader;
-use webrtc::media::Sample;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecParameters;
-use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
-use webrtc::rtp_transceiver::RTCPFeedback;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
+use tokio::{
+    sync::{mpsc, Notify},
+    time::interval,
+};
+use webrtc::{
+    api::{
+        interceptor_registry::register_default_interceptors,
+        media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8},
+        APIBuilder, API,
+    },
+    ice_transport::{
+        ice_candidate::RTCIceCandidateInit, ice_connection_state::RTCIceConnectionState,
+        ice_credential_type::RTCIceCredentialType, ice_server::RTCIceServer,
+    },
+    interceptor::registry::Registry,
+    media::{
+        io::{ivf_reader::IVFReader, ogg_reader::OggReader},
+        Sample,
+    },
+    peer_connection::{
+        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
+        policy::bundle_policy::RTCBundlePolicy, sdp::session_description::RTCSessionDescription,
+        RTCPeerConnection,
+    },
+    rtp_transceiver::{
+        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        RTCPFeedback,
+    },
+    track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
+};
+
+use crate::{metrics::Metrics, settings::Settings};
 
 /// Message sent from the publishing task to the signaling task
 #[derive(Debug)]
@@ -379,14 +382,6 @@ impl MediaPipeline {
             .add_transceiver_from_kind(RTPCodecType::Video, None)
             .await?;
 
-        let notify_tx = Arc::new(Notify::new());
-        let notify_rx = notify_tx.clone();
-
-        peer_connection.on_track(Box::new(move |tick, trick, track| {
-            // TODO?
-            Box::pin(async move {})
-        }));
-
         // Set the handler for ICE connection state
         // This will notify you when the peer has connected/disconnected
         peer_connection.on_ice_connection_state_change(Box::new(
@@ -396,7 +391,7 @@ impl MediaPipeline {
                 if connection_state == RTCIceConnectionState::Connected {
                     println!("Ctrl+C the remote client to stop the demo");
                 } else if connection_state == RTCIceConnectionState::Failed {
-                    notify_tx.notify_waiters();
+                    // TODO: set status to failed
                 }
                 Box::pin(async {})
             },
@@ -460,7 +455,7 @@ impl MediaPipeline {
 }
 
 async fn send_audio_task(
-    base_time: SystemTime,
+    _base_time: SystemTime,
     notify_audio: Arc<Notify>,
     audio_track: Arc<TrackLocalStaticSample>,
 ) -> Result<()> {

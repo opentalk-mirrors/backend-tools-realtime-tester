@@ -1,13 +1,20 @@
+use std::sync::Arc;
+
 use axum::{http::StatusCode, routing::get, Extension, Router};
-use opentelemetry::global;
-use opentelemetry::metrics::{Histogram, MetricsError, Unit, UpDownCounter};
-use opentelemetry::sdk::export::metrics::{aggregation, AggregatorSelector};
-use opentelemetry::sdk::metrics::aggregators::{histogram, sum, Aggregator};
-use opentelemetry::sdk::metrics::sdk_api::Descriptor;
-use opentelemetry::sdk::metrics::{controllers, processors};
+use opentelemetry::{
+    global,
+    metrics::{Histogram, MetricsError, Unit, UpDownCounter},
+    sdk::{
+        export::metrics::{aggregation, AggregatorSelector},
+        metrics::{
+            aggregators::{histogram, sum, Aggregator},
+            controllers, processors,
+            sdk_api::Descriptor,
+        },
+    },
+};
 use opentelemetry_prometheus::PrometheusExporter;
 use prometheus::{Encoder, TextEncoder};
-use std::sync::Arc;
 
 pub struct Metrics {
     exporter: PrometheusExporter,
