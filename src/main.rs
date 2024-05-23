@@ -1,8 +1,6 @@
 use anyhow::{Context as _, Result};
 use futures::future::join_all;
-use gst::glib;
 use http::HttpClient;
-use media::MediaPipelineHandle;
 use opentelemetry::Context;
 use settings::Settings;
 use std::sync::Arc;
@@ -17,41 +15,16 @@ mod settings;
 mod signaling;
 mod status;
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     pretty_env_logger::init();
+
+    println!("Parsing audio/video track...");
+    media::MediaData::get();
+    println!("Finished parsing!");
+
     let status = status::init()?;
 
-    // Initialize GStreamer
-    gst::init()?;
-
-    // Create glib mainloop
-    let main_loop = glib::MainLoop::new(None, false);
-
-    // Spin up thread and create tokio runtime for signaling
-    std::thread::spawn({
-        let main_loop = main_loop.clone();
-        move || {
-            let result = tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(async_main(status.clone()));
-
-            if let Err(e) = result {
-                eprintln!("{e:?}");
-            }
-
-            main_loop.quit();
-        }
-    });
-
-    // Wait until main_loop.quit() is called
-    main_loop.run();
-
-    Ok(())
-}
-
-/// "actual" main function without the glib/gstreamer boilerplace.
-/// Run on the tokio runtime
-async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
     let metrics = metrics::start_http_server();
 
     // Load settings
@@ -68,13 +41,9 @@ async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
 
     println!("Created HTTP client");
 
-    // Create a gstreamer pipeline used for the publishing on the glib runtime
-    let media_handle =
-        MediaPipelineHandle::create_pipeline(settings.clone(), metrics.clone()).await;
-
     // Get existing rooms we could use
     let mut rooms = if settings.stress.reuse_existing_rooms {
-        let mut rooms = http_client.get_rooms().await?;
+        let mut rooms = http_client.get_rooms(settings.stress.rooms).await?;
         rooms.truncate(settings.stress.rooms);
         println!("Reusing rooms {:#?}", rooms);
         rooms
@@ -112,7 +81,6 @@ async fn async_main(status: Arc<status::GlobalStatus>) -> Result<()> {
                 status.clone(),
                 metrics.clone(),
                 http_client.clone(),
-                media_handle.clone(),
                 number,
                 room.clone(),
             );
@@ -145,7 +113,6 @@ async fn participant_task(
     status: Arc<status::GlobalStatus>,
     metrics: Arc<metrics::Metrics>,
     http_client: Arc<http::HttpClient>,
-    publish_handle: MediaPipelineHandle,
     task_id: usize,
     room: String,
 ) -> Result<()> {
@@ -170,7 +137,6 @@ async fn participant_task(
         metrics.clone(),
         shutdown,
         task_id,
-        publish_handle,
         ticket,
         format!("{}-{}", settings.stress.name_prefix, task_id),
     )

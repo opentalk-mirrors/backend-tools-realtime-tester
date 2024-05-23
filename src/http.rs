@@ -134,7 +134,7 @@ impl HttpClient {
     }
 
     /// Get a list ids of rooms that are accessible
-    pub async fn get_rooms(&self) -> Result<Vec<String>> {
+    pub async fn get_rooms(&self, max: usize) -> Result<Vec<String>> {
         const PER_PAGE: i64 = 25;
 
         let url = self.make_controller_url("v1/rooms");
@@ -160,7 +160,7 @@ impl HttpClient {
                 ret.extend(rooms.into_iter().map(|room| room.id));
 
                 // Getting fewer results than requested, must be last page
-                if (rooms_len as i64) < PER_PAGE {
+                if ret.len() >= max || (rooms_len as i64) < PER_PAGE {
                     break;
                 }
             } else {
