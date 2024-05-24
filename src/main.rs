@@ -90,8 +90,7 @@ async fn main() -> Result<()> {
             let status = status.clone();
             let task = tokio::spawn(async move {
                 if let Err(e) = future.await {
-                    status.participants.lock().unwrap()[number].error = true;
-                    eprintln!("participant task failed {e:?}");
+                    status.participants.lock().unwrap()[number].error = Some(format!("{e:?}"));
                 }
             });
 

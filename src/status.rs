@@ -56,7 +56,7 @@ pub struct ParticipantStatus {
     pub connected: bool,
     pub joined: bool,
 
-    pub error: bool,
+    pub error: Option<String>,
 
     pub publish_status: WebRtcStatus,
     pub subscribe_status: HashMap<String, WebRtcStatus>,
@@ -110,6 +110,8 @@ impl DrawThread {
 
             last_write = Instant::now();
 
+            let mut errors: HashMap<&str, u32> = HashMap::new();
+
             let mut participant_error = 0;
 
             let mut active_websocket_connections = 0;
@@ -124,8 +126,9 @@ impl DrawThread {
             let mut webrtc_subscription_up = 0;
 
             for p in &last_state {
-                if p.error {
+                if let Some(e) = &p.error {
                     participant_error += 1;
+                    *errors.entry(e.as_str()).or_default() += 1;
                     continue;
                 }
 
@@ -165,18 +168,21 @@ impl DrawThread {
             }
 
             println!(
-                "Status update\n\
+                "\nStatus update:\n\
                       Participants error'd:     {participant_error}\n\
                       Websocket connections:    {active_websocket_connections}\n\
                       Room joined:              {rooms_joined}\n\
                       WebRTC publish created:   {webrtc_publish_created}\n\
                       WebRTC publish completed: {webrtc_publish_completed}\n\
                       WebRTC publish up:        {webrtc_publish_up}\n\
-                      WebRTC subscriptions up:  {webrtc_subscription_created}\n\
-                      WebRTC subscriptions up:  {webrtc_subscription_completed}\n\
-                      WebRTC subscriptions up:  {webrtc_subscription_up}\n\
-            "
+                      WebRTC subscriptions created:   {webrtc_subscription_created}\n\
+                      WebRTC subscriptions completed: {webrtc_subscription_completed}\n\
+                      WebRTC subscriptions up:        {webrtc_subscription_up}"
             );
+
+            for (e, n) in errors {
+                println!("\nGot following error on {n} participants:\n{e}")
+            }
         }
     }
 }
