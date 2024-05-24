@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::settings::Settings;
+
 pub struct HttpClient {
     settings: Arc<Settings>,
     client: reqwest::Client,

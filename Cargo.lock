@@ -1254,6 +1254,7 @@ dependencies = [
  "openidconnect",
  "opentelemetry",
  "opentelemetry-prometheus",
+ "parking_lot",
  "pretty_env_logger",
  "prometheus",
  "rand",

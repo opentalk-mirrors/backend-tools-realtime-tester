@@ -38,7 +38,7 @@ use webrtc::{
     track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
 };
 
-use crate::{metrics::Metrics, settings::Settings};
+use crate::status::GlobalStatus;
 
 /// Message sent from the publishing task to the signaling task
 #[derive(Debug)]
@@ -66,7 +66,8 @@ pub enum Target {
 
 /// The pipeline which runs on the glib runtime
 pub struct MediaPipeline {
-    metrics: Arc<Metrics>,
+    status: Arc<GlobalStatus>,
+    index: usize,
 
     api: API,
     config: RTCConfiguration,
@@ -83,8 +84,8 @@ struct Subscription {
 
 impl MediaPipeline {
     pub fn new(
-        settings: Arc<Settings>,
-        metrics: Arc<Metrics>,
+        status: Arc<GlobalStatus>,
+        index: usize,
     ) -> Result<(Self, mpsc::UnboundedReceiver<MediaToSignalingMessage>)> {
         // Create a MediaEngine object to configure the supported codec
         let mut m = MediaEngine::default();
@@ -174,9 +175,10 @@ impl MediaPipeline {
 
         Ok((
             Self {
+                status,
+                index,
                 api,
                 config,
-                metrics,
                 publish: None,
                 tx,
                 subscriptions: HashMap::new(),
@@ -257,9 +259,11 @@ impl MediaPipeline {
 
         // Set the handler for ICE connection state
         // This will notify you when the peer has connected/disconnected
+        let status = self.status.clone();
+        let index = self.index;
         peer_connection.on_ice_connection_state_change(Box::new(
             move |connection_state: RTCIceConnectionState| {
-                println!("Connection State has changed {connection_state}");
+                status.publish_status(index).ice_connection_state = connection_state;
                 if connection_state == RTCIceConnectionState::Connected {
                     notify_tx.notify_waiters();
                 }
@@ -269,16 +273,11 @@ impl MediaPipeline {
 
         // Set the handler for Peer connection state
         // This will notify you when the peer has connected/disconnected
+        let status = self.status.clone();
+        let index = self.index;
         peer_connection.on_peer_connection_state_change(Box::new(
-            move |s: RTCPeerConnectionState| {
-                println!("Peer Connection State has changed: {s}");
-
-                if s == RTCPeerConnectionState::Failed {
-                    // Wait until PeerConnection has had no network activity for 30 seconds or another failure. It may be reconnected using an ICE Restart.
-                    // Use webrtc.PeerConnectionStateDisconnected if you are interested in detecting faster timeout.
-                    // Note that the PeerConnection may come back from PeerConnectionStateDisconnected.
-                    println!("Peer Connection has gone to failed exiting");
-                }
+            move |connection_state: RTCPeerConnectionState| {
+                status.publish_status(index).peer_connection_state = connection_state;
 
                 Box::pin(async {})
             },
@@ -384,15 +383,24 @@ impl MediaPipeline {
 
         // Set the handler for ICE connection state
         // This will notify you when the peer has connected/disconnected
+        let status = self.status.clone();
+        let index = self.index;
+        let id = participant_id.clone();
         peer_connection.on_ice_connection_state_change(Box::new(
             move |connection_state: RTCIceConnectionState| {
-                println!("Connection State has changed {connection_state}");
+                status.update_subscribe(index, &id, |s| s.ice_connection_state = connection_state);
 
-                if connection_state == RTCIceConnectionState::Connected {
-                    println!("Ctrl+C the remote client to stop the demo");
-                } else if connection_state == RTCIceConnectionState::Failed {
-                    // TODO: set status to failed
-                }
+                Box::pin(async {})
+            },
+        ));
+
+        let status = self.status.clone();
+        let index = self.index;
+        let id = participant_id.clone();
+        peer_connection.on_peer_connection_state_change(Box::new(
+            move |connection_state: RTCPeerConnectionState| {
+                status.update_subscribe(index, &id, |s| s.peer_connection_state = connection_state);
+
                 Box::pin(async {})
             },
         ));
@@ -419,6 +427,19 @@ impl MediaPipeline {
 
                 on_ice_candidate_tx.send(msg).unwrap();
             })
+        }));
+
+        let on_track_tx = self.tx.clone();
+        let on_track_participant_id = participant_id.clone();
+        peer_connection.on_track(Box::new(move |track, _rtp_receiver, _rtp_transmitter| {
+            on_track_tx
+                .send(MediaToSignalingMessage::MediaReceived {
+                    participant_id: on_track_participant_id.clone(),
+                    media_type: track.kind().to_string(),
+                })
+                .unwrap();
+
+            Box::pin(async move {})
         }));
 
         peer_connection
@@ -466,7 +487,7 @@ async fn send_audio_task(
     const OGG_PAGE_DURATION: Duration = Duration::from_millis(20);
     let mut ticker = interval(OGG_PAGE_DURATION);
 
-    for n in 0.. {
+    for _n in 0.. {
         for (frame, duration) in media_data.audio.iter() {
             audio_track
                 .write_sample(&Sample {

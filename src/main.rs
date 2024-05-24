@@ -3,16 +3,11 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context as _, Result};
 use futures::future::join_all;
 use http::HttpClient;
-use opentelemetry::Context;
 use settings::Settings;
-use tokio::{
-    sync::broadcast,
-    time::{sleep, Instant},
-};
+use tokio::{sync::broadcast, time::sleep};
 
 mod http;
 mod media;
-mod metrics;
 mod settings;
 mod signaling;
 mod status;
@@ -21,19 +16,17 @@ mod status;
 async fn main() -> Result<()> {
     pretty_env_logger::init();
 
-    println!("Parsing audio/video track...");
-    media::MediaData::get();
-    println!("Finished parsing!");
-
-    let status = status::init()?;
-
-    let metrics = metrics::start_http_server();
-
     // Load settings
     let settings = Settings::load("config.toml").context("Failed to load settings")?;
     let settings = Arc::new(settings);
 
-    println!("{settings:?}");
+    let status = status::init(settings.stress.without_media)?;
+
+    if !settings.stress.without_media {
+        println!("Parsing audio and video track...");
+        media::MediaData::get();
+        println!("Finished parsing!");
+    }
 
     let http_client = Arc::new(
         HttpClient::discover(&settings)
@@ -41,7 +34,7 @@ async fn main() -> Result<()> {
             .context("Failed to create authenticated HTTP client")?,
     );
 
-    println!("Created HTTP client");
+    println!("Created HTTP client, fetching rooms...");
 
     // Get existing rooms we could use
     let mut rooms = if settings.stress.reuse_existing_rooms {
@@ -69,28 +62,26 @@ async fn main() -> Result<()> {
             status
                 .participants
                 .lock()
-                .unwrap()
                 .push(status::ParticipantStatus::default());
 
             if let ms @ 1.. = settings.stress.join_delay_ms {
                 sleep(Duration::from_millis(ms)).await;
             }
 
-            let number = (i * settings.stress.participants_per_room) + j;
+            let index = (i * settings.stress.participants_per_room) + j;
             let future = participant_task(
                 settings.clone(),
                 shutdown.subscribe(),
                 status.clone(),
-                metrics.clone(),
                 http_client.clone(),
-                number,
+                index,
                 room.clone(),
             );
 
             let status = status.clone();
             let task = tokio::spawn(async move {
                 if let Err(e) = future.await {
-                    status.participants.lock().unwrap()[number].error = Some(format!("{e:?}"));
+                    status.participant(index).error = Some(format!("{e:?}"));
                 }
             });
 
@@ -112,58 +103,36 @@ async fn participant_task(
     settings: Arc<Settings>,
     shutdown: broadcast::Receiver<()>,
     status: Arc<status::GlobalStatus>,
-    metrics: Arc<metrics::Metrics>,
     http_client: Arc<http::HttpClient>,
-    task_id: usize,
+    index: usize,
     room: String,
 ) -> Result<()> {
-    let start = Instant::now();
-
     let ticket = http_client
         .start(&room)
         .await
         .context("Failed to retrieve ticket to room")?;
 
-    metrics.ticket_fetch_duration_secs.record(
-        &Context::current(),
-        start.elapsed().as_secs_f64(),
-        &[],
-    );
-
-    let start = Instant::now();
-
     let mut signaling = signaling::Signaling::connect(
         settings.clone(),
         status.clone(),
-        metrics.clone(),
         shutdown,
-        task_id,
+        index,
         ticket,
-        format!("{}-{}", settings.stress.name_prefix, task_id),
+        format!("{}-{}", settings.stress.name_prefix, index),
     )
     .await
     .context("failed to connect to signaling")?;
 
-    metrics.websocket_establish_secs.record(
-        &Context::current(),
-        start.elapsed().as_secs_f64(),
-        &[],
-    );
-
-    metrics.websockets_count.add(&Context::current(), 1, &[]);
-
     signaling.run().await?;
 
     sleep(Duration::from_millis(
-        task_id as u64 * settings.stress.join_delay_ms,
+        index as u64 * settings.stress.join_delay_ms,
     ))
     .await;
 
     signaling.close().await?;
 
-    metrics.websockets_count.add(&Context::current(), -1, &[]);
-
-    status.participants.lock().unwrap()[task_id].joined = false;
+    status.participant(index).connected = false;
 
     Ok(())
 }
