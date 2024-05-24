@@ -15,7 +15,6 @@ anyhow = "1"
 thiserror = "1"
 
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros"] }
-uuid = { version = "1", features = ["serde"] }
 
 tt = { package = "tokio-tungstenite", version = "0.20.1", features = [
     "rustls-tls-native-roots",
@@ -30,12 +29,3 @@ serde_json = "1"
 rand = "0.8"
 
 openidconnect = "3"
-
-
-# Metrics
-opentelemetry-prometheus = "0.12"
-prometheus = "0.13"
-opentelemetry = { version = "0.19", default-features = false, features = [
-    "metrics",
-] }
-axum = "0.6"
