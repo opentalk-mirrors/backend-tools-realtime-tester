@@ -1,16 +1,16 @@
-use crate::settings::Settings;
-use anyhow::{bail, Context, Result};
 use core::fmt::Display;
-use openidconnect::reqwest::Error;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use anyhow::{bail, Context, Result};
 use openidconnect::{
-    AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse, ResourceOwnerPassword,
+    reqwest::Error, AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse,
+    ResourceOwnerPassword,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 use tokio::sync::RwLock;
+
+use crate::settings::Settings;
 
 pub struct HttpClient {
     settings: Arc<Settings>,
@@ -134,7 +134,7 @@ impl HttpClient {
     }
 
     /// Get a list ids of rooms that are accessible
-    pub async fn get_rooms(&self) -> Result<Vec<String>> {
+    pub async fn get_rooms(&self, max: usize) -> Result<Vec<String>> {
         const PER_PAGE: i64 = 25;
 
         let url = self.make_controller_url("v1/rooms");
@@ -160,7 +160,7 @@ impl HttpClient {
                 ret.extend(rooms.into_iter().map(|room| room.id));
 
                 // Getting fewer results than requested, must be last page
-                if (rooms_len as i64) < PER_PAGE {
+                if ret.len() >= max || (rooms_len as i64) < PER_PAGE {
                     break;
                 }
             } else {

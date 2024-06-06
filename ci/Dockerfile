@@ -1,11 +1,12 @@
-FROM git.opentalk.dev:5050/opentalk/backend/containers/rust:alpine3.18 AS Builder
+FROM git.opentalk.dev:5050/opentalk/backend/containers/rust:alpine3.19 AS Builder
 
-RUN apk add --no-cache musl-dev glib-dev openssl-dev gstreamer-dev gst-plugins-base-dev gst-plugins-bad-dev
+RUN apk add --no-cache musl-dev openssl-dev
 
 WORKDIR /stress
 
 COPY ./Cargo.toml ./Cargo.toml
 COPY ./Cargo.lock ./Cargo.lock
+COPY assets assets
 
 RUN mkdir src
 # We need a proper main.rs to make the first cargo build run
@@ -19,9 +20,9 @@ COPY src src
 RUN touch src/main.rs
 RUN RUSTFLAGS=-Ctarget-feature=-crt-static cargo build --release
 
-FROM alpine:3.18
+FROM alpine:3.19
 
-RUN apk add --no-cache glib libssl1.1 libcrypto1.1 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad libnice-gstreamer gst-libav
+RUN apk add --no-cache glib libssl3 libcrypto3 libgcc
 
 WORKDIR /stress
 
