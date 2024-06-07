@@ -19,7 +19,7 @@ use webrtc::{
     },
     ice_transport::{
         ice_candidate::RTCIceCandidateInit, ice_connection_state::RTCIceConnectionState,
-        ice_credential_type::RTCIceCredentialType, ice_server::RTCIceServer,
+        ice_server::RTCIceServer,
     },
     interceptor::registry::Registry,
     media::{
@@ -64,7 +64,6 @@ pub enum Target {
     Subscribe(String),
 }
 
-/// The pipeline which runs on the glib runtime
 pub struct MediaPipeline {
     status: Arc<GlobalStatus>,
     index: usize,
@@ -78,6 +77,28 @@ pub struct MediaPipeline {
     subscriptions: HashMap<String, Subscription>,
 }
 
+impl Drop for MediaPipeline {
+    fn drop(&mut self) {
+        let mut connections = vec![];
+
+        if let Some(publish) = self.publish.take() {
+            connections.push(publish);
+        }
+
+        for (_, sub) in self.subscriptions.drain() {
+            connections.push(sub.pc);
+        }
+
+        if !connections.is_empty() {
+            tokio::spawn(async move {
+                for connection in connections {
+                    let _ = connection.close().await;
+                }
+            });
+        }
+    }
+}
+
 struct Subscription {
     pc: RTCPeerConnection,
 }
@@ -85,6 +106,7 @@ struct Subscription {
 impl MediaPipeline {
     pub fn new(
         status: Arc<GlobalStatus>,
+        ice_server: Vec<RTCIceServer>,
         index: usize,
     ) -> Result<(Self, mpsc::UnboundedReceiver<MediaToSignalingMessage>)> {
         // Create a MediaEngine object to configure the supported codec
@@ -158,15 +180,7 @@ impl MediaPipeline {
 
         // Prepare the configuration
         let config = RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec![
-                    "stun:hetzner.kerkmann.dev".into(),
-                    "turn:hetzner.kerkmann.dev".into(),
-                ],
-                username: "a".into(),
-                credential: "a".into(),
-                credential_type: RTCIceCredentialType::Password,
-            }],
+            ice_servers: ice_server,
             bundle_policy: RTCBundlePolicy::MaxBundle,
             ..Default::default()
         };
@@ -287,8 +301,7 @@ impl MediaPipeline {
         peer_connection.on_ice_candidate(Box::new(move |candidate| {
             let on_ice_candidate_tx = on_ice_candidate_tx.clone();
             Box::pin(async move {
-                let msg = if let Some(candidate) = candidate {
-                    let candidate = candidate.to_json().unwrap();
+                let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
                     MediaToSignalingMessage::Candidate {
                         target: Target::Publish,
                         mline: candidate.sdp_mline_index.unwrap_or(0) as _,
@@ -298,11 +311,14 @@ impl MediaPipeline {
                     MediaToSignalingMessage::EndOfCandidates(Target::Publish)
                 };
 
-                on_ice_candidate_tx.send(msg).unwrap();
+                let _ = on_ice_candidate_tx.send(msg);
             })
         }));
 
-        let offer = peer_connection.create_offer(None).await.unwrap();
+        let offer = peer_connection
+            .create_offer(None)
+            .await
+            .context("Failed to create WebRtc offer")?;
 
         peer_connection.set_local_description(offer.clone()).await?;
 
@@ -411,9 +427,7 @@ impl MediaPipeline {
             let on_ice_candidate_tx = on_ice_candidate_tx.clone();
             let on_ice_candidate_participant_id = on_ice_candidate_participant_id.clone();
             Box::pin(async move {
-                let msg = if let Some(candidate) = candidate {
-                    let candidate = candidate.to_json().unwrap();
-
+                let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
                     MediaToSignalingMessage::Candidate {
                         target: Target::Subscribe(on_ice_candidate_participant_id),
                         mline: candidate.sdp_mline_index.unwrap_or(0) as _,
@@ -425,19 +439,17 @@ impl MediaPipeline {
                     ))
                 };
 
-                on_ice_candidate_tx.send(msg).unwrap();
+                let _ = on_ice_candidate_tx.send(msg);
             })
         }));
 
         let on_track_tx = self.tx.clone();
         let on_track_participant_id = participant_id.clone();
         peer_connection.on_track(Box::new(move |track, _rtp_receiver, _rtp_transmitter| {
-            on_track_tx
-                .send(MediaToSignalingMessage::MediaReceived {
-                    participant_id: on_track_participant_id.clone(),
-                    media_type: track.kind().to_string(),
-                })
-                .unwrap();
+            let _ = on_track_tx.send(MediaToSignalingMessage::MediaReceived {
+                participant_id: on_track_participant_id.clone(),
+                media_type: track.kind().to_string(),
+            });
 
             Box::pin(async move {})
         }));

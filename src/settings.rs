@@ -1,6 +1,7 @@
 use config::{Config, ConfigError, Environment, File, FileFormat};
 use openidconnect::{ClientId, ClientSecret, IssuerUrl, ResourceOwnerUsername};
 use serde::Deserialize;
+use webrtc::ice_transport::ice_server::RTCIceServer;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -42,8 +43,6 @@ pub struct ControllerSettings {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Stress {
-    #[serde(flatten)]
-    pub media: MediaSettings,
     #[serde(default)]
     pub join_delay_ms: u64,
 
@@ -61,20 +60,10 @@ pub struct Stress {
     pub chat_message_delta_secs: Option<u32>,
     #[serde(default)]
     pub chat_message_jitter: f32,
+    #[serde(default)]
+    pub ice_server: Vec<RTCIceServer>,
 }
 
 fn default_name_prefix() -> String {
     "Stress Test Participant".into()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MediaSettings {
-    pub video_width: u32,
-    pub video_height: u32,
-    #[serde(default = "default_video_pattern")]
-    pub video_pattern: String,
-}
-
-fn default_video_pattern() -> String {
-    "ball".into()
 }

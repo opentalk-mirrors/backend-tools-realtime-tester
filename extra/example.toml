@@ -18,18 +18,6 @@ password = "test"
 
 # The stress test settings
 [stress]
-
-video_width = 1280
-video_height = 720
-
-# The video pattern to display
-# See gstreamer docs for more all available patterns
-# https://gstreamer.freedesktop.org/documentation/videotestsrc/index.html?gi-language=c#GstVideoTestSrcPattern
-#video_pattern=ball
-
-# Deplay the participants joining
-#join_delay_ms = 0
-
 # Amount of rooms to connect to
 rooms = 1
 # Check for existing rooms to use
@@ -49,3 +37,12 @@ without_media = false
 
 # How many participants in a room should send audio
 unmuted_per_room = 1
+
+# ICE servers to use for webrtc sessions
+# See https://docs.rs/webrtc/latest/webrtc/ice_transport/ice_server/struct.RTCIceServer.html
+# When using servers without authentication (e.g. only stun) username, credential must still be set to any some non-zero length string
+[[stress.ice_server]]
+urls = ["stun:stun.example.org", "turn:stun.example.org"]
+username = "alice"
+credential = "hunter2"
+credential_type = "Password"

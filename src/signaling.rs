@@ -111,7 +111,8 @@ impl Signaling {
         status.participant(index).joined = true;
 
         // Prepare the publishing of media
-        let (media, media_receiver) = MediaPipeline::new(status.clone(), index)?;
+        let (media, media_receiver) =
+            MediaPipeline::new(status.clone(), settings.stress.ice_server.clone(), index)?;
 
         let video_subscription_range = random_page_range(participants.len());
 

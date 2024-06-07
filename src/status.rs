@@ -108,7 +108,7 @@ fn run(status: Arc<GlobalStatus>, without_media: bool) -> ! {
 
         last_write = Instant::now();
 
-        let mut errors: HashMap<&str, u32> = HashMap::new();
+        let mut errors: BTreeMap<&str, u32> = BTreeMap::new();
 
         let mut participant_error = 0;
 
