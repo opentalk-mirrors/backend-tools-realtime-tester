@@ -4,7 +4,10 @@ use anyhow::{Context as _, Result};
 use futures::future::join_all;
 use http::HttpClient;
 use settings::Settings;
-use tokio::{sync::broadcast, time::sleep};
+use tokio::{
+    sync::broadcast,
+    time::{sleep, timeout},
+};
 
 mod http;
 mod media;
@@ -93,7 +96,8 @@ async fn main() -> Result<()> {
 
     shutdown.send(()).ok();
 
-    join_all(running_tasks).await;
+    // Wait up to 5 seconds for all tasks to exit properly
+    let _ = timeout(Duration::from_secs(5), join_all(running_tasks)).await;
 
     Ok(())
 }
@@ -107,15 +111,44 @@ async fn participant_task(
     index: usize,
     room: String,
 ) -> Result<()> {
+    for i in 0.. {
+        if !shutdown.is_empty() {
+            return Ok(());
+        }
+
+        if i > 0 {
+            // This is the case of a reconnect, wait a bit and then try again
+            sleep(Duration::from_secs(1) * i).await;
+        }
+
+        if let Err(e) =
+            join_room_and_run_signaling(&settings, &shutdown, &status, &http_client, index, &room)
+                .await
+        {
+            log::debug!("participant task {index} failed with: {e:?}");
+        }
+    }
+
+    Ok(())
+}
+
+async fn join_room_and_run_signaling(
+    settings: &Arc<Settings>,
+    shutdown: &broadcast::Receiver<()>,
+    status: &Arc<status::GlobalStatus>,
+    http_client: &Arc<HttpClient>,
+    index: usize,
+    room: &str,
+) -> Result<(), anyhow::Error> {
     let ticket = http_client
-        .start(&room)
+        .start(room)
         .await
         .context("Failed to retrieve ticket to room")?;
 
     let mut signaling = signaling::Signaling::connect(
         settings.clone(),
         status.clone(),
-        shutdown,
+        shutdown.resubscribe(),
         index,
         ticket,
         format!("{}-{}", settings.stress.name_prefix, index),
@@ -124,12 +157,6 @@ async fn participant_task(
     .context("failed to connect to signaling")?;
 
     signaling.run().await?;
-
-    sleep(Duration::from_millis(
-        index as u64 * settings.stress.join_delay_ms,
-    ))
-    .await;
-
     signaling.close().await?;
 
     status.participant(index).connected = false;
