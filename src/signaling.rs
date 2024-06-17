@@ -198,9 +198,9 @@ impl Signaling {
                         .iter()
                         .position(|p| p.id == participant.id)
                     {
-                        self.status.remove_subscribe(self.number, &participant.id);
                         self.participants.remove(idx);
                         self.media_handle.remove_subscribe(participant.id).await?;
+
                         self.change_page().await?;
                     }
                 }
@@ -216,9 +216,6 @@ impl Signaling {
 
                     // Find index of this participant in our list
                     if self.participants.iter().any(|p| p.id == participant_id) {
-                        self.status
-                            .add_subscribe(self.number, participant_id.clone());
-
                         // Send SDP answer to controller
                         send(
                             &mut self.websocket,
@@ -280,10 +277,14 @@ impl Signaling {
                         )
                         .await?;
                     } else {
-                        self.status
-                            .update_subscribe(self.number, &source.source, |status| {
+                        // no collapse
+                        if let Some(key) =
+                            self.media_handle.status_key_of_subscription(&source.source)
+                        {
+                            self.status.update_subscribe(self.number, key, |status| {
                                 status.webrtcup = true;
                             });
+                        }
                     }
                 }
                 proto::MediaPayload::WebRtcDown(source) => {
@@ -292,10 +293,14 @@ impl Signaling {
 
                         status.webrtcup = false;
                     } else {
-                        self.status
-                            .update_subscribe(self.number, &source.source, |status| {
+                        // no collapse
+                        if let Some(key) =
+                            self.media_handle.status_key_of_subscription(&source.source)
+                        {
+                            self.status.update_subscribe(self.number, key, |status| {
                                 status.webrtcup = false;
                             });
+                        }
                     }
                 }
                 proto::MediaPayload::MediaStatus(status) => {
@@ -453,22 +458,42 @@ impl Signaling {
                     .iter()
                     .position(|x| x.id == participant_id)
                 {
-                    self.status
-                        .update_subscribe(self.number, &participant_id, |status| {
-                            status.receiving = true
-                        });
+                    if let Some(key) = self
+                        .media_handle
+                        .status_key_of_subscription(&participant_id)
+                    {
+                        self.status
+                            .update_subscribe(self.number, key, |status| status.receiving = true);
 
-                    // Check if we want a video feed of this participant, if not configure video
-                    // to not be sent anymore
-                    configure_subscription(
+                        // Check if we want a video feed of this participant, if not configure video
+                        // to not be sent anymore
+                        configure_subscription(
+                            &mut self.websocket,
+                            &participant_id,
+                            Some(self.video_subscription_range.contains(&i)),
+                            None,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            MediaToSignalingMessage::Disconnected(target) => match target {
+                Target::Publish => {
+                    send(
                         &mut self.websocket,
-                        &participant_id,
-                        Some(self.video_subscription_range.contains(&i)),
-                        None,
+                        json!({
+                            "namespace": "media",
+                            "payload": {
+                                "action": "resub",
+                                "scope": "global",
+                                "content": "Hello, this is a hardcoded test message!",
+                            }
+                        }),
                     )
                     .await?;
                 }
-            }
+                Target::Subscribe(_) => todo!(),
+            },
         }
 
         Ok(())

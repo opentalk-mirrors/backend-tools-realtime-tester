@@ -7,9 +7,10 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
+use slotmap::DefaultKey;
 use tokio::{
     sync::{mpsc, Notify},
-    time::interval,
+    time::{interval, sleep},
 };
 use webrtc::{
     api::{
@@ -54,6 +55,8 @@ pub enum MediaToSignalingMessage {
         participant_id: String,
         media_type: String,
     },
+
+    Disconnected(Target),
 }
 
 #[derive(Debug)]
@@ -101,6 +104,7 @@ impl Drop for MediaPipeline {
 
 struct Subscription {
     pc: RTCPeerConnection,
+    key: DefaultKey,
 }
 
 impl MediaPipeline {
@@ -201,6 +205,10 @@ impl MediaPipeline {
         ))
     }
 
+    pub fn status_key_of_subscription(&self, id: &str) -> Option<DefaultKey> {
+        self.subscriptions.get(id).map(|s| s.key)
+    }
+
     /// Instruct the media task to create a publish webrtc object
     pub async fn create_publish(&mut self) -> Result<String> {
         let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
@@ -275,12 +283,31 @@ impl MediaPipeline {
         // This will notify you when the peer has connected/disconnected
         let status = self.status.clone();
         let index = self.index;
+        let mut disconnected_timeout = None;
+        let tx = self.tx.clone();
         peer_connection.on_ice_connection_state_change(Box::new(
             move |connection_state: RTCIceConnectionState| {
+                use RTCIceConnectionState::*;
+
                 status.publish_status(index).ice_connection_state = connection_state;
-                if connection_state == RTCIceConnectionState::Connected {
+
+                if matches!(connection_state, Connected | Failed) {
                     notify_tx.notify_waiters();
                 }
+
+                if matches!(connection_state, Disconnected) {
+                    if disconnected_timeout.is_none() {
+                        let tx = tx.clone();
+
+                        disconnected_timeout = Some(tokio::spawn(async move {
+                            sleep(Duration::from_secs(10)).await;
+                            let _ = tx.send(MediaToSignalingMessage::Disconnected(Target::Publish));
+                        }));
+                    }
+                } else if let Some(disconnected_timeout) = disconnected_timeout.take() {
+                    disconnected_timeout.abort();
+                }
+
                 Box::pin(async {})
             },
         ));
@@ -389,6 +416,8 @@ impl MediaPipeline {
     ) -> Result<String> {
         let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
 
+        let key = self.status.add_subscribe(self.index);
+
         // Allow us to receive 1 audio track, and 1 video track
         peer_connection
             .add_transceiver_from_kind(RTPCodecType::Audio, None)
@@ -402,9 +431,27 @@ impl MediaPipeline {
         let status = self.status.clone();
         let index = self.index;
         let id = participant_id.clone();
+        let mut disconnected_timeout = None;
+        let tx = self.tx.clone();
         peer_connection.on_ice_connection_state_change(Box::new(
             move |connection_state: RTCIceConnectionState| {
-                status.update_subscribe(index, &id, |s| s.ice_connection_state = connection_state);
+                use RTCIceConnectionState::*;
+
+                status.update_subscribe(index, key, |s| s.ice_connection_state = connection_state);
+
+                if matches!(connection_state, Disconnected) {
+                    if disconnected_timeout.is_none() {
+                        let tx = tx.clone();
+                        let id = id.clone();
+                        disconnected_timeout = Some(tokio::spawn(async move {
+                            sleep(Duration::from_secs(10)).await;
+                            let _ = tx
+                                .send(MediaToSignalingMessage::Disconnected(Target::Subscribe(id)));
+                        }));
+                    }
+                } else if let Some(disconnected_timeout) = disconnected_timeout.take() {
+                    disconnected_timeout.abort();
+                }
 
                 Box::pin(async {})
             },
@@ -412,10 +459,9 @@ impl MediaPipeline {
 
         let status = self.status.clone();
         let index = self.index;
-        let id = participant_id.clone();
         peer_connection.on_peer_connection_state_change(Box::new(
             move |connection_state: RTCPeerConnectionState| {
-                status.update_subscribe(index, &id, |s| s.peer_connection_state = connection_state);
+                status.update_subscribe(index, key, |s| s.peer_connection_state = connection_state);
 
                 Box::pin(async {})
             },
@@ -474,6 +520,7 @@ impl MediaPipeline {
             participant_id,
             Subscription {
                 pc: peer_connection,
+                key,
             },
         );
 
@@ -482,7 +529,10 @@ impl MediaPipeline {
 
     /// Remove a webrtc subscription
     pub async fn remove_subscribe(&mut self, participant_id: String) -> Result<()> {
-        self.subscriptions.remove(&participant_id);
+        if let Some(sub) = self.subscriptions.remove(&participant_id) {
+            self.status.remove_subscribe(self.index, sub.key);
+        }
+
         Ok(())
     }
 }

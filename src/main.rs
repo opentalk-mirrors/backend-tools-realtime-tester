@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result};
 use futures::future::join_all;
 use http::HttpClient;
 use settings::Settings;
+use status::ParticipantStatus;
 use tokio::{
     sync::broadcast,
     time::{sleep, timeout},
@@ -127,6 +128,8 @@ async fn participant_task(
         {
             log::debug!("participant task {index} failed with: {e:?}");
         }
+
+        *status.participant(index) = ParticipantStatus::default();
     }
 
     Ok(())
@@ -158,8 +161,6 @@ async fn join_room_and_run_signaling(
 
     signaling.run().await?;
     signaling.close().await?;
-
-    status.participant(index).connected = false;
 
     Ok(())
 }
