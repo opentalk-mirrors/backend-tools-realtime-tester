@@ -410,7 +410,13 @@ impl Signaling {
             } => {
                 let target_id = match &target {
                     Target::Publish => &self.participant_id,
-                    Target::Subscribe(participant_id) => participant_id,
+                    Target::Subscribe(key, participant_id) => {
+                        if !self.status.has_subscribe(self.number, *key) {
+                            return Ok(());
+                        }
+
+                        participant_id
+                    }
                 };
 
                 send(
@@ -433,7 +439,13 @@ impl Signaling {
             MediaToSignalingMessage::EndOfCandidates(target) => {
                 let target_id = match &target {
                     Target::Publish => &self.participant_id,
-                    Target::Subscribe(participant_id) => participant_id,
+                    Target::Subscribe(key, participant_id) => {
+                        if !self.status.has_subscribe(self.number, *key) {
+                            return Ok(());
+                        }
+
+                        participant_id
+                    }
                 };
 
                 send(
@@ -484,15 +496,32 @@ impl Signaling {
                         json!({
                             "namespace": "media",
                             "payload": {
-                                "action": "resub",
-                                "scope": "global",
-                                "content": "Hello, this is a hardcoded test message!",
+                                "action": "resubscribe",
+                                "target": self.participant_id,
+                                "media_session_type": "video",
                             }
                         }),
                     )
                     .await?;
                 }
-                Target::Subscribe(_) => todo!(),
+                Target::Subscribe(key, id) => {
+                    if !self.status.has_subscribe(self.number, key) {
+                        return Ok(());
+                    }
+
+                    send(
+                        &mut self.websocket,
+                        json!({
+                            "namespace": "media",
+                            "payload": {
+                                "action": "resubscribe",
+                                "target": id,
+                                "media_session_type": "video",
+                            }
+                        }),
+                    )
+                    .await?;
+                }
             },
         }
 
@@ -604,6 +633,10 @@ async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
             Some(Message::Ping(data)) => websocket.send(Message::Pong(data)).await?,
             Some(Message::Text(data)) => {
                 return Ok(data);
+            }
+            Some(Message::Close(c)) => {
+                log::debug!("Received close frame: {c:?}");
+                bail!("received close frame");
             }
             Some(_) => {}
             None => bail!("websocket connection closed"),

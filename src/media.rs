@@ -64,7 +64,7 @@ pub enum Target {
     /// Targeting the publish webrtc stream
     Publish,
     /// Targeting the subscribe webrtcstream for the given participant_id
-    Subscribe(String),
+    Subscribe(DefaultKey, String),
 }
 
 pub struct MediaPipeline {
@@ -416,6 +416,15 @@ impl MediaPipeline {
     ) -> Result<String> {
         let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
 
+        if let Some(sub) = self.subscriptions.remove(&participant_id) {
+            let connection = sub.pc;
+            self.status.remove_subscribe(self.index, sub.key);
+
+            tokio::spawn(async move {
+                let _ = connection.close().await;
+            });
+        }
+
         let key = self.status.add_subscribe(self.index);
 
         // Allow us to receive 1 audio track, and 1 video track
@@ -443,10 +452,12 @@ impl MediaPipeline {
                     if disconnected_timeout.is_none() {
                         let tx = tx.clone();
                         let id = id.clone();
+                        let key = key;
                         disconnected_timeout = Some(tokio::spawn(async move {
                             sleep(Duration::from_secs(10)).await;
-                            let _ = tx
-                                .send(MediaToSignalingMessage::Disconnected(Target::Subscribe(id)));
+                            let _ = tx.send(MediaToSignalingMessage::Disconnected(
+                                Target::Subscribe(key, id),
+                            ));
                         }));
                     }
                 } else if let Some(disconnected_timeout) = disconnected_timeout.take() {
@@ -469,18 +480,20 @@ impl MediaPipeline {
 
         let on_ice_candidate_tx = self.tx.clone();
         let on_ice_candidate_participant_id = participant_id.clone();
+        let key_ = key;
         peer_connection.on_ice_candidate(Box::new(move |candidate| {
             let on_ice_candidate_tx = on_ice_candidate_tx.clone();
             let on_ice_candidate_participant_id = on_ice_candidate_participant_id.clone();
             Box::pin(async move {
                 let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
                     MediaToSignalingMessage::Candidate {
-                        target: Target::Subscribe(on_ice_candidate_participant_id),
+                        target: Target::Subscribe(key_, on_ice_candidate_participant_id),
                         mline: candidate.sdp_mline_index.unwrap_or(0) as _,
                         candidate: candidate.candidate,
                     }
                 } else {
                     MediaToSignalingMessage::EndOfCandidates(Target::Subscribe(
+                        key_,
                         on_ice_candidate_participant_id,
                     ))
                 };

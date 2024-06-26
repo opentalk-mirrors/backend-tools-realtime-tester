@@ -126,10 +126,9 @@ async fn participant_task(
             join_room_and_run_signaling(&settings, &shutdown, &status, &http_client, index, &room)
                 .await
         {
-            log::debug!("participant task {index} failed with: {e:?}");
+            log::debug!("participant task {index} failed with: {e:#?}");
+            *status.participant(index) = ParticipantStatus::default();
         }
-
-        *status.participant(index) = ParticipantStatus::default();
     }
 
     Ok(())

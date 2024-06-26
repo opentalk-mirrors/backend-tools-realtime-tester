@@ -15,6 +15,14 @@ pub struct GlobalStatus {
 }
 
 impl GlobalStatus {
+    pub fn has_subscribe(&self, index: usize, key: DefaultKey) -> bool {
+        self.participants
+            .lock()
+            .get(index)
+            .map(|p| p.subscribe_status.contains_key(key))
+            .unwrap_or_default()
+    }
+
     pub fn participant(&self, index: usize) -> MappedMutexGuard<'_, ParticipantStatus> {
         MutexGuard::map(self.participants.lock(), |p| &mut p[index])
     }
