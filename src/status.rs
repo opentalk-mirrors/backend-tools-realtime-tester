@@ -110,10 +110,10 @@ fn run(status: Arc<GlobalStatus>, without_media: bool) -> ! {
 
         let state = status.participants.lock();
 
-        let (
+        let Metrics {
             errors,
             participant_error,
-            active_websocket_connections,
+            websocket_connections,
             rooms_joined,
             webrtc_publish_created,
             webrtc_publish_up,
@@ -123,13 +123,13 @@ fn run(status: Arc<GlobalStatus>, without_media: bool) -> ! {
             webrtc_subscription_created,
             webrtc_subscription_up,
             webrtc_subscription_receiving,
-        ) = collect_metrics(&state);
+        } = collect_metrics(&state);
 
         println!();
         println!(
             "Status update:\n\
             Participants error'd:     {participant_error}\n\
-            Websocket connections:    {active_websocket_connections}\n\
+            Websocket connections:    {websocket_connections}\n\
             Room joined:              {rooms_joined}"
         );
 
@@ -163,28 +163,27 @@ fn run(status: Arc<GlobalStatus>, without_media: bool) -> ! {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn collect_metrics(
-    last_state: &Vec<ParticipantStatus>,
-) -> (
-    BTreeMap<&str, u32>,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    BTreeMap<u8, u32>,
-    BTreeMap<u8, u32>,
-    i32,
-    i32,
-    i32,
-) {
+struct Metrics<'i> {
+    errors: BTreeMap<&'i str, u32>,
+    participant_error: i32,
+    websocket_connections: i32,
+    rooms_joined: i32,
+    webrtc_publish_created: i32,
+    webrtc_publish_up: i32,
+    webrtc_publish_receiving: i32,
+    ice_connection_states: BTreeMap<u8, u32>,
+    peer_connection_states: BTreeMap<u8, u32>,
+    webrtc_subscription_created: i32,
+    webrtc_subscription_up: i32,
+    webrtc_subscription_receiving: i32,
+}
+
+fn collect_metrics(last_state: &Vec<ParticipantStatus>) -> Metrics {
     let mut errors: BTreeMap<&str, u32> = BTreeMap::new();
 
     let mut participant_error = 0;
 
-    let mut active_websocket_connections = 0;
+    let mut websocket_connections = 0;
     let mut rooms_joined = 0;
 
     let mut webrtc_publish_created = 0;
@@ -209,7 +208,7 @@ fn collect_metrics(
             continue;
         }
 
-        active_websocket_connections += 1;
+        websocket_connections += 1;
 
         if p.joined {
             rooms_joined += 1;
@@ -257,26 +256,9 @@ fn collect_metrics(
         }
     }
 
-    (
+    Metrics {
         errors,
         participant_error,
-        active_websocket_connections,
-        rooms_joined,
-        webrtc_publish_created,
-        webrtc_publish_up,
-        webrtc_publish_receiving,
-        ice_connection_states,
-        peer_connection_states,
-        webrtc_subscription_created,
-        webrtc_subscription_up,
-        webrtc_subscription_receiving,
-    )
-}
-
-async fn get_metrics(s: Arc<GlobalStatus>) -> String {
-    let (
-        _,
-        _,
         websocket_connections,
         rooms_joined,
         webrtc_publish_created,
@@ -287,7 +269,24 @@ async fn get_metrics(s: Arc<GlobalStatus>) -> String {
         webrtc_subscription_created,
         webrtc_subscription_up,
         webrtc_subscription_receiving,
-    ) = collect_metrics(&s.participants.lock());
+    }
+}
+
+async fn get_metrics(s: Arc<GlobalStatus>) -> String {
+    let Metrics {
+        errors: _,
+        participant_error: _,
+        websocket_connections,
+        rooms_joined,
+        webrtc_publish_created,
+        webrtc_publish_up,
+        webrtc_publish_receiving,
+        ice_connection_states,
+        peer_connection_states,
+        webrtc_subscription_created,
+        webrtc_subscription_up,
+        webrtc_subscription_receiving,
+    } = collect_metrics(&s.participants.lock());
 
     let mut dyn_metrics = String::new();
 

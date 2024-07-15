@@ -753,9 +753,10 @@ mod proto {
 
     #[derive(Debug, Deserialize)]
     pub struct MediaStatus {
+        #[allow(dead_code)]
         pub kind: String,
         pub receiving: bool,
-
+        #[allow(dead_code)]
         pub source: String,
     }
 
@@ -800,10 +801,12 @@ mod proto {
     #[derive(Debug, Default, Deserialize)]
     pub struct MediaData {
         pub video: Option<MediaSessionState>,
+        #[allow(dead_code)]
         pub screen: Option<MediaSessionState>,
     }
 
     #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
     pub struct MediaSessionState {
         pub video: bool,
         pub audio: bool,

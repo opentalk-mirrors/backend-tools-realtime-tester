@@ -53,6 +53,7 @@ pub enum MediaToSignalingMessage {
 
     MediaReceived {
         participant_id: String,
+        #[allow(dead_code)]
         media_type: String,
     },
 
