@@ -1,22 +1,29 @@
 use std::{fmt::Display, future::pending, ops::Range, pin::Pin, sync::Arc, time::Duration};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context, Result, bail};
 use futures::{Future, SinkExt, StreamExt};
+use livekit_api::signal_client::{self, SignalClient, SignalEvent, SignalOptions};
+use livekit_protocol::{
+    AddTrackRequest, SessionDescription, TrickleRequest, signal_response::Message,
+};
+use proto::Participant;
 use rand::prelude::*;
 use reqwest::header::SEC_WEBSOCKET_PROTOCOL;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     net::TcpStream,
     select,
-    sync::{broadcast, mpsc},
+    sync::{Mutex, broadcast, mpsc},
     time::sleep,
 };
 use tt::{
-    tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message as TtMessage, client::IntoClientRequest},
 };
 
 use crate::{
+    Room,
     media::{MediaPipeline, MediaToSignalingMessage, Target},
     settings::Settings,
     status::GlobalStatus,
@@ -26,13 +33,6 @@ use crate::{
 pub struct Signaling {
     settings: Arc<Settings>,
 
-    status: Arc<GlobalStatus>,
-
-    number: usize,
-
-    /// Id of this Signaling connection in the conference
-    participant_id: String,
-
     /// Handle to the media pipeline
     media_handle: MediaPipeline,
 
@@ -41,6 +41,9 @@ pub struct Signaling {
 
     /// Websocket connection
     websocket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+
+    livekit: Option<SignalClient>,
+    livekit_events: Option<mpsc::UnboundedReceiver<signal_client::SignalEvent>>,
 
     /// List of all remote participant states
     participants: Vec<proto::Participant>,
@@ -53,18 +56,21 @@ pub struct Signaling {
 
     /// Application shutdown signal
     shutdown: broadcast::Receiver<()>,
+
+    room: Arc<Mutex<Room>>,
 }
 
 impl Signaling {
     /// Connect to the k3K controller with the given settings and parameters
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn connect(
         settings: Arc<Settings>,
         status: Arc<GlobalStatus>,
         shutdown: broadcast::Receiver<()>,
-        index: usize,
+        index: u64,
         ticket: String,
         display_name: String,
+        room: Arc<Mutex<Room>>,
     ) -> Result<Self> {
         // Construct websocket uri
         let uri = if settings.controller.insecure {
@@ -83,8 +89,6 @@ impl Signaling {
         // Connect using the request to the K3K-Controller
         let (mut websocket, _) = tt::connect_async(request).await?;
 
-        status.participant(index).connected = true;
-
         // Send the join message
         send(
             &mut websocket,
@@ -99,48 +103,138 @@ impl Signaling {
         .await?;
 
         // Wait for the response to the join and extract our participant id from the response!
-        let (participant_id, participants) = if let proto::Payload::Control {
-            payload: proto::ControlPayload::JoinSuccess { id, participants },
+        let proto::Payload::Control {
+            payload:
+                proto::ControlPayload::JoinSuccess {
+                    id: _id,
+                    mut participants,
+                    livekit,
+                },
         } = recv_payload(&mut websocket).await?
-        {
-            (id, participants)
-        } else {
+        else {
             bail!("unexpected message after join");
         };
 
-        status.participant(index).joined = true;
+        participants.retain(|p| p.control.left_at.is_none());
 
         // Prepare the publishing of media
-        let (media, media_receiver) =
-            MediaPipeline::new(status.clone(), settings.stress.ice_server.clone(), index)?;
+        let (mut media, media_receiver) =
+            MediaPipeline::new(status.clone(), settings.stress.ice_server.clone())?;
 
         let video_subscription_range = random_page_range(participants.len());
-
         let next_chat_message = calculate_next_chat_message_delta(&settings);
 
-        let mut this = Self {
+        let mut livekit_client = None;
+        let mut livekit_events = None;
+
+        // No publishing when not requested.
+        if !settings.stress.without_media {
+            let (livekit, livekit_response, livekit_receiver) = SignalClient::connect(
+                &livekit.public_url,
+                &livekit.token,
+                SignalOptions::default(),
+            )
+            .await
+            .context("livekit failed to connect")?;
+
+            let offer = media.create_publish(index).await?;
+            livekit
+                .send(livekit_protocol::signal_request::Message::Offer(
+                    livekit_protocol::SessionDescription {
+                        r#type: "offer".into(),
+                        sdp: offer,
+                    },
+                ))
+                .await;
+
+            livekit
+                .send(livekit_protocol::signal_request::Message::AddTrack(
+                    AddTrackRequest {
+                        cid: "video".into(),
+                        name: String::new(),
+                        r#type: 1,
+                        width: 1920,
+                        height: 1080,
+                        muted: false,
+                        disable_dtx: true,
+                        source: 1,
+                        layers: vec![],
+                        simulcast_codecs: vec![],
+                        sid: String::new(),
+                        stereo: false,
+                        disable_red: true,
+                        encryption: 0,
+                        stream: String::new(),
+                    },
+                ))
+                .await;
+
+            livekit
+                .send(livekit_protocol::signal_request::Message::AddTrack(
+                    AddTrackRequest {
+                        cid: "audio".into(),
+                        name: String::new(),
+                        r#type: 0,
+                        width: 0,
+                        height: 0,
+                        muted: false,
+                        disable_dtx: true,
+                        source: 2,
+                        layers: vec![],
+                        simulcast_codecs: vec![],
+                        sid: String::new(),
+                        stereo: false,
+                        disable_red: true,
+                        encryption: 0,
+                        stream: String::new(),
+                    },
+                ))
+                .await;
+
+            let participant = livekit_response
+                .participant
+                .as_ref()
+                .context("Participant info exists")?;
+            {
+                let ref_room = &mut room.lock().await;
+                ref_room
+                    .participant_tracks
+                    .push(livekit_protocol::ParticipantTracks {
+                        participant_sid: participant.sid.clone(),
+                        track_sids: participant.tracks.iter().map(|t| t.sid.clone()).collect(),
+                    });
+            }
+
+            livekit_client = Some(livekit);
+            livekit_events = Some(livekit_receiver);
+        }
+
+        Ok(Signaling {
             settings,
-            status,
-            number: index,
-            participant_id,
             media_handle: media,
             media_receiver,
-            participants,
             websocket,
+            livekit: livekit_client,
+            livekit_events,
+            participants,
             video_subscription_range,
             next_chat_message,
             shutdown,
-        };
+            room,
+        })
+    }
 
-        if !this.settings.stress.without_media {
-            this.start_publishing().await?
+    async fn livekit_recv(
+        events: &mut Option<mpsc::UnboundedReceiver<signal_client::SignalEvent>>,
+    ) -> Option<SignalEvent> {
+        match events {
+            Some(event_listener) => event_listener.recv().await,
+            None => pending().await,
         }
-
-        Ok(this)
     }
 
     /// Run the signaling task until terminated via the shutdown signal
-    pub async fn run(&mut self) -> Result<()> {
+    pub async fn run(&mut self, index: u64) -> Result<()> {
         loop {
             select! {
                 msg = recv_payload(&mut self.websocket) => {
@@ -151,7 +245,10 @@ impl Signaling {
                 msg = self.media_receiver.recv() => {
                     self.handle_media_task_msg(msg.unwrap()).await?;
                 }
-                _ = &mut self.next_chat_message => {
+                msg = Self::livekit_recv(&mut self.livekit_events) => {
+                    self.handle_livekit_event(msg.unwrap(), index).await?;
+                }
+                () = &mut self.next_chat_message => {
                     self.send_chat_message().await?;
                 }
                 _ = self.shutdown.recv() => {
@@ -161,11 +258,118 @@ impl Signaling {
         }
     }
 
+    async fn handle_livekit_event(
+        &mut self,
+        msg: signal_client::SignalEvent,
+        index: u64,
+    ) -> Result<()> {
+        let Some(ref mut livekit) = self.livekit else {
+            return Ok(());
+        };
+
+        let message = match msg {
+            signal_client::SignalEvent::Message(message) => *message,
+            signal_client::SignalEvent::Close(message) => {
+                bail!("Livekit Signaling Server: {message}")
+            }
+        };
+
+        match message {
+            Message::Join(..) => {
+                log::trace!("Joined.");
+                Ok(())
+            }
+            Message::Answer(session_description) => {
+                self.media_handle
+                    .receive_answer(session_description.sdp)
+                    .await?;
+
+                Ok(())
+            }
+            Message::Offer(session_description) => {
+                let answer = self
+                    .media_handle
+                    .create_subscribe(session_description.sdp, index)
+                    .await?;
+
+                livekit
+                    .send(livekit_protocol::signal_request::Message::Answer(
+                        SessionDescription {
+                            r#type: "answer".into(),
+                            sdp: answer,
+                        },
+                    ))
+                    .await;
+
+                Ok(())
+            }
+            Message::Trickle(trickle_request) => {
+                #[derive(Deserialize)]
+                struct CandidateInit {
+                    #[serde(rename = "sdpMLineIndex")]
+                    sdp_mline_index: u64,
+                    candidate: String,
+                }
+
+                let init: CandidateInit = serde_json::from_str(&trickle_request.candidate_init)?;
+
+                self.media_handle
+                    .receive_candidate(
+                        trickle_request.target == 1,
+                        init.candidate,
+                        init.sdp_mline_index,
+                    )
+                    .await?;
+
+                Ok(())
+            }
+            Message::Update(participant_update) => {
+                let mut ref_room = self.room.lock().await;
+                for participant in participant_update.participants {
+                    for track in participant.tracks {
+                        match track.r#type() {
+                            livekit_protocol::TrackType::Audio => {
+                                if track.muted {
+                                    continue;
+                                }
+                                log::debug!("push audio track {:?}", track.sid);
+                                ref_room.audio_tracks.push(track.sid);
+                            }
+                            livekit_protocol::TrackType::Video => {
+                                log::debug!("push video track {:?}", track.sid);
+                                ref_room.video_tracks.push(track.sid);
+                            }
+                            livekit_protocol::TrackType::Data => {}
+                        }
+                    }
+                }
+
+                Ok(())
+            }
+            Message::TrackPublished(track_published) => {
+                log::trace!("track published: {}", track_published.cid);
+                Ok(())
+            }
+            Message::TrackUnpublished(track_unpublished) => {
+                log::trace!("track unpublished: {}", track_unpublished.track_sid);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn handle_websocket_msg(&mut self, msg: proto::Payload) -> Result<()> {
         match msg {
             proto::Payload::Control { payload } => match payload {
                 proto::ControlPayload::JoinSuccess { .. } => {}
                 proto::ControlPayload::Update(participant) => {
+                    log::debug!(
+                        "checking for participant index: {:?}",
+                        self.participants
+                            .iter()
+                            .position(|p| p.id == participant.id)
+                    );
+
                     if let Some(idx) = self
                         .participants
                         .iter()
@@ -174,22 +378,38 @@ impl Signaling {
                         let old = std::mem::replace(&mut self.participants[idx], participant);
                         let new = &self.participants[idx];
 
-                        if old.publishes() && !new.publishes() {
-                            self.media_handle.remove_subscribe(old.id).await?;
-                        } else if new.publishes() && !old.publishes() {
-                            subscribe_to(&mut self.websocket, &new.id).await?;
+                        let room = self.room.lock().await;
+                        if room.publishes(&old) && !room.publishes(new) {
+                            log::debug!("Sending unsubscribe event");
+                            self.livekit
+                                .as_ref()
+                                .expect("publish requires livekit connection")
+                                .send(room.create_unsubscribe_request(&old))
+                                .await;
+                        } else if room.publishes(new) && !room.publishes(&old) {
+                            log::debug!("Sending subscribe event");
+                            self.livekit
+                                .as_ref()
+                                .expect("publish requires livekit connection")
+                                .send(room.create_subscribe_request(new))
+                                .await;
                         }
-
-                        self.change_page().await?;
                     }
+
+                    self.change_page().await?;
                 }
                 proto::ControlPayload::Joined(participant) => {
-                    if participant.publishes() {
-                        subscribe_to(&mut self.websocket, &participant.id).await?;
+                    {
+                        let room = self.room.lock().await;
+                        if room.publishes(&participant) {
+                            self.livekit
+                                .as_ref()
+                                .expect("publish requires livekit connection")
+                                .send(room.create_subscribe_request(&participant))
+                                .await;
+                        }
+                        self.participants.push(participant);
                     }
-
-                    self.participants.push(participant);
-
                     self.change_page().await?;
                 }
                 proto::ControlPayload::Left(participant) => {
@@ -199,112 +419,20 @@ impl Signaling {
                         .position(|p| p.id == participant.id)
                     {
                         self.participants.remove(idx);
-                        self.media_handle.remove_subscribe(participant.id).await?;
+                        {
+                            let room = self.room.lock().await;
+                            if let Some(ref livekit) = self.livekit {
+                                livekit
+                                    .send(room.create_unsubscribe_request(&Participant {
+                                        id: participant.id,
+                                        control: proto::ControlData { left_at: None },
+                                    }))
+                                    .await;
+                            }
+                        }
 
                         self.change_page().await?;
                     }
-                }
-            },
-            proto::Payload::Media { payload } => match payload {
-                proto::MediaPayload::SdpOffer(offer) => {
-                    let participant_id = offer.source.clone();
-
-                    let answer = self
-                        .media_handle
-                        .create_subscribe(offer.source, offer.sdp)
-                        .await?;
-
-                    // Find index of this participant in our list
-                    if self.participants.iter().any(|p| p.id == participant_id) {
-                        // Send SDP answer to controller
-                        send(
-                            &mut self.websocket,
-                            json!({
-                                "namespace": "media",
-                                "payload": {
-                                    "action": "sdp_answer",
-                                    "sdp": answer,
-                                    "target": participant_id,
-                                    "media_session_type": "video",
-                                }
-                            }),
-                        )
-                        .await?;
-                    } else {
-                        // Not found in our list, remove
-                        self.media_handle.remove_subscribe(participant_id).await?;
-                    }
-                }
-                proto::MediaPayload::SdpAnswer(answer) => {
-                    self.media_handle.receive_answer(answer.sdp).await?;
-                }
-                proto::MediaPayload::SdpCandidate(candidate) => {
-                    self.media_handle
-                        .receive_candidate(
-                            (candidate.source != self.participant_id).then_some(candidate.source),
-                            candidate.candidate.candidate,
-                            candidate.candidate.sdp_m_line_index,
-                        )
-                        .await?;
-                }
-                proto::MediaPayload::SdpEndOfCandidates(source) => {
-                    self.media_handle
-                        .receive_end_of_candidates(
-                            (source.source != self.participant_id).then_some(source.source),
-                            0,
-                        )
-                        .await?;
-                }
-                proto::MediaPayload::WebRtcUp(source) => {
-                    if source.source == self.participant_id {
-                        self.status.publish_status(self.number).webrtcup = true;
-
-                        let audio = (self.number) < self.settings.stress.unmuted_per_room;
-
-                        send(
-                            &mut self.websocket,
-                            json!({
-                                "namespace": "media",
-                                "payload": {
-                                    "action": "publish_complete",
-                                    "media_session_type": "video",
-                                    "media_session_state": {
-                                        "audio": audio,
-                                        "video": true
-                                    }
-                                }
-                            }),
-                        )
-                        .await?;
-                    } else {
-                        // no collapse
-                        if let Some(key) =
-                            self.media_handle.status_key_of_subscription(&source.source)
-                        {
-                            self.status.update_subscribe(self.number, key, |status| {
-                                status.webrtcup = true;
-                            });
-                        }
-                    }
-                }
-                proto::MediaPayload::WebRtcDown(source) => {
-                    if source.source == self.participant_id {
-                        let mut status = self.status.publish_status(self.number);
-
-                        status.webrtcup = false;
-                    } else {
-                        // no collapse
-                        if let Some(key) =
-                            self.media_handle.status_key_of_subscription(&source.source)
-                        {
-                            self.status.update_subscribe(self.number, key, |status| {
-                                status.webrtcup = false;
-                            });
-                        }
-                    }
-                }
-                proto::MediaPayload::MediaStatus(status) => {
-                    self.status.publish_status(self.number).receiving = status.receiving;
                 }
             },
             proto::Payload::Recording { payload } => {
@@ -321,38 +449,6 @@ impl Signaling {
                     )
                     .await?;
                 }
-            }
-        }
-        Ok(())
-    }
-
-    async fn start_publishing(&mut self) -> Result<()> {
-        let offer = self
-            .media_handle
-            .create_publish()
-            .await
-            .context("Failed to create publish")?;
-
-        send(
-            &mut self.websocket,
-            json!({
-                "namespace": "media",
-                "payload": {
-                    "action": "publish",
-                    "target": self.participant_id,
-                    "media_session_type": "video",
-                    "sdp": offer
-                }
-            }),
-        )
-        .await?;
-
-        self.status.publish_status(self.number).created = true;
-
-        // For every publishing participant send subscribe request
-        for participant in self.participants.iter() {
-            if participant.publishes() {
-                subscribe_to(&mut self.websocket, &participant.id).await?;
             }
         }
 
@@ -374,7 +470,10 @@ impl Signaling {
             return Ok(());
         }
 
-        let new = random_page_range(self.participants.len());
+        let room = self.room.lock().await;
+        log::trace!("Participants: {:?}", self.participants.len());
+        let new = random_page_range(room.video_tracks.len());
+        log::trace!("Range: {new:?}");
 
         if self.video_subscription_range == new {
             return Ok(());
@@ -382,147 +481,86 @@ impl Signaling {
 
         self.video_subscription_range = new;
 
-        // Configure ALL subscribers
-        // This can cause some error noise as this is racy (e.g. participants which publish but we haven't finished subscribing yet)
-        for (i, participant) in self.participants.iter().enumerate() {
-            if participant.publishes() {
-                // Assume we subscribed to this participant already
-                configure_subscription(
-                    &mut self.websocket,
-                    &participant.id,
-                    Some(self.video_subscription_range.contains(&i)),
-                    None,
-                )
-                .await?;
-            }
+        if room.video_tracks.is_empty() {
+            return Ok(());
         }
+
+        self.livekit
+            .as_ref()
+            .expect("subscription requires livekit connection")
+            .send(livekit_protocol::signal_request::Message::Subscription(
+                livekit_protocol::UpdateSubscription {
+                    track_sids: room.video_tracks[self.video_subscription_range.clone()].to_vec(),
+                    subscribe: true,
+                    participant_tracks: room.participant_tracks.clone(),
+                },
+            ))
+            .await;
 
         Ok(())
     }
 
     /// Handle messages from the publishing task
     async fn handle_media_task_msg(&mut self, msg: MediaToSignalingMessage) -> Result<()> {
+        let Some(livekit) = &self.livekit else {
+            return Ok(());
+        };
         match msg {
             MediaToSignalingMessage::Candidate {
                 target,
                 mline,
                 candidate,
             } => {
-                let target_id = match &target {
-                    Target::Publish => &self.participant_id,
-                    Target::Subscribe(key, participant_id) => {
-                        if !self.status.has_subscribe(self.number, *key) {
-                            return Ok(());
-                        }
-
-                        participant_id
-                    }
+                let target = match target {
+                    Target::Publish => 0,
+                    Target::Subscribe => 1,
                 };
 
-                send(
-                    &mut self.websocket,
-                    json!({
-                        "namespace": "media",
-                        "payload": {
-                            "action": "sdp_candidate",
-                            "candidate": {
+                livekit
+                    .send(livekit_protocol::signal_request::Message::Trickle(
+                        TrickleRequest {
+                            candidate_init: json!({
                                 "candidate": candidate,
+                                "sdpMid": "",
                                 "sdpMLineIndex": mline,
-                            },
-                            "target": target_id,
-                            "media_session_type": "video",
-                        }
-                    }),
-                )
-                .await?;
+                                "usernameFragment": null
+                            })
+                            .to_string(),
+                            target,
+                            r#final: false,
+                        },
+                    ))
+                    .await;
             }
             MediaToSignalingMessage::EndOfCandidates(target) => {
-                let target_id = match &target {
-                    Target::Publish => &self.participant_id,
-                    Target::Subscribe(key, participant_id) => {
-                        if !self.status.has_subscribe(self.number, *key) {
-                            return Ok(());
-                        }
-
-                        participant_id
-                    }
+                let target = match target {
+                    Target::Publish => 0,
+                    Target::Subscribe => 1,
                 };
 
-                send(
-                    &mut self.websocket,
-                    json!({
-                        "namespace": "media",
-                        "payload": {
-                            "action": "sdp_end_of_candidates",
-                            "target": target_id,
-                            "media_session_type": "video",
-                        }
-                    }),
-                )
-                .await?;
+                livekit
+                    .send(livekit_protocol::signal_request::Message::Trickle(
+                        TrickleRequest {
+                            candidate_init: String::new(),
+                            target,
+                            r#final: true,
+                        },
+                    ))
+                    .await;
             }
-            MediaToSignalingMessage::MediaReceived {
-                participant_id,
-                media_type: _,
-            } => {
-                if let Some(i) = self
-                    .participants
-                    .iter()
-                    .position(|x| x.id == participant_id)
-                {
-                    if let Some(key) = self
-                        .media_handle
-                        .status_key_of_subscription(&participant_id)
-                    {
-                        self.status
-                            .update_subscribe(self.number, key, |status| status.receiving = true);
-
-                        // Check if we want a video feed of this participant, if not configure video
-                        // to not be sent anymore
-                        configure_subscription(
-                            &mut self.websocket,
-                            &participant_id,
-                            Some(self.video_subscription_range.contains(&i)),
-                            None,
-                        )
-                        .await?;
-                    }
-                }
+            MediaToSignalingMessage::Disconnected => {
+                log::trace!("Disconnecting...");
+                livekit
+                    .send(livekit_protocol::signal_request::Message::Leave(
+                        livekit_protocol::LeaveRequest {
+                            can_reconnect: true,
+                            reason: livekit_protocol::DisconnectReason::ClientInitiated.into(),
+                            action: livekit_protocol::leave_request::Action::Disconnect.into(),
+                            regions: None,
+                        },
+                    ))
+                    .await;
             }
-            MediaToSignalingMessage::Disconnected(target) => match target {
-                Target::Publish => {
-                    send(
-                        &mut self.websocket,
-                        json!({
-                            "namespace": "media",
-                            "payload": {
-                                "action": "resubscribe",
-                                "target": self.participant_id,
-                                "media_session_type": "video",
-                            }
-                        }),
-                    )
-                    .await?;
-                }
-                Target::Subscribe(key, id) => {
-                    if !self.status.has_subscribe(self.number, key) {
-                        return Ok(());
-                    }
-
-                    send(
-                        &mut self.websocket,
-                        json!({
-                            "namespace": "media",
-                            "payload": {
-                                "action": "resubscribe",
-                                "target": id,
-                                "media_session_type": "video",
-                            }
-                        }),
-                    )
-                    .await?;
-                }
-            },
         }
 
         Ok(())
@@ -559,9 +597,8 @@ fn calculate_next_chat_message_delta(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     if let Some(secs) = settings.stress.chat_message_delta_secs {
         let secs = secs as f32;
-
         let jitter = settings.stress.chat_message_jitter.max(0.01);
-        let jitter = rand::thread_rng().gen_range((1.0 - jitter)..(1.0 + jitter));
+        let jitter = rand::rng().random_range((1.0 - jitter)..(1.0 + jitter));
 
         Box::pin(sleep(Duration::from_secs((secs * jitter) as u64)))
     } else {
@@ -583,7 +620,7 @@ fn random_page_range(len: usize) -> Range<usize> {
     }
 
     // Choose a random page
-    let page = thread_rng().gen_range(0..pages);
+    let page = rand::rng().random_range(0..pages);
 
     if page == pages - 1 && rem != 0 {
         // Special case: subscribe to last page but the number of participants is not divisible by 9
@@ -599,10 +636,8 @@ async fn send(
     websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     data: impl Display,
 ) -> Result<()> {
-    // println!("Send: {data}");
-
     websocket
-        .send(Message::Text(data.to_string()))
+        .send(TtMessage::Text(data.to_string()))
         .await
         .context("Failed to send data to websocket")?;
     Ok(())
@@ -630,11 +665,11 @@ async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
             .transpose()
             .context("Failed to receive data from websocket")?
         {
-            Some(Message::Ping(data)) => websocket.send(Message::Pong(data)).await?,
-            Some(Message::Text(data)) => {
+            Some(TtMessage::Ping(data)) => websocket.send(TtMessage::Pong(data)).await?,
+            Some(TtMessage::Text(data)) => {
                 return Ok(data);
             }
-            Some(Message::Close(c)) => {
+            Some(TtMessage::Close(c)) => {
                 log::debug!("Received close frame: {c:?}");
                 bail!("received close frame");
             }
@@ -644,50 +679,8 @@ async fn recv(websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
     }
 }
 
-async fn subscribe_to(
-    websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
-    participant_id: &str,
-) -> Result<()> {
-    send(
-        websocket,
-        json!({
-            "namespace": "media",
-            "payload": {
-                "action": "subscribe",
-                "target": participant_id,
-                "media_session_type": "video",
-            }
-        }),
-    )
-    .await
-}
-
-async fn configure_subscription(
-    websocket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
-    participant_id: &str,
-    video: Option<bool>,
-    substream: Option<u8>,
-) -> Result<()> {
-    send(
-        websocket,
-        json!({
-            "namespace": "media",
-            "payload": {
-                "action": "configure",
-                "target": participant_id,
-                "media_session_type": "video",
-                "configuration": {
-                    "video": video,
-                    "substream": substream,
-                }
-            }
-        }),
-    )
-    .await
-}
-
 /// Incoming types from the controller to us
-mod proto {
+pub mod proto {
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
@@ -695,69 +688,8 @@ mod proto {
     pub enum Payload {
         #[serde(rename = "control")]
         Control { payload: ControlPayload },
-        #[serde(rename = "media")]
-        Media { payload: MediaPayload },
         #[serde(rename = "recording")]
         Recording { payload: RecordingPayload },
-    }
-
-    #[derive(Debug, Deserialize)]
-    #[serde(tag = "message")]
-    #[allow(clippy::enum_variant_names)]
-    pub enum MediaPayload {
-        #[serde(rename = "sdp_offer")]
-        SdpOffer(Sdp),
-        #[serde(rename = "sdp_answer")]
-        SdpAnswer(Sdp),
-        #[serde(rename = "sdp_candidate")]
-        SdpCandidate(SdpCandidate),
-        #[serde(rename = "sdp_end_of_candidates")]
-        SdpEndOfCandidates(SdpEndOfCandidates),
-
-        #[serde(rename = "webrtc_up")]
-        WebRtcUp(Source),
-        #[serde(rename = "webrtc_down")]
-        WebRtcDown(Source),
-
-        #[serde(rename = "media_status")]
-        MediaStatus(MediaStatus),
-    }
-    #[derive(Debug, Deserialize)]
-    pub struct Source {
-        pub source: String,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct Sdp {
-        pub sdp: String,
-        pub source: String,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct SdpCandidate {
-        pub candidate: TrickleCandidate,
-        pub source: String,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct TrickleCandidate {
-        #[serde(rename = "sdpMLineIndex")]
-        pub sdp_m_line_index: u64,
-        pub candidate: String,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct SdpEndOfCandidates {
-        pub source: String,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct MediaStatus {
-        #[allow(dead_code)]
-        pub kind: String,
-        pub receiving: bool,
-        #[allow(dead_code)]
-        pub source: String,
     }
 
     #[derive(Debug, Deserialize)]
@@ -766,6 +698,7 @@ mod proto {
         JoinSuccess {
             id: String,
             participants: Vec<Participant>,
+            livekit: LiveKitData,
         },
         Update(Participant),
         Joined(Participant),
@@ -777,39 +710,21 @@ mod proto {
         pub id: String,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Clone, Debug, Deserialize)]
     pub struct Participant {
         pub id: String,
-
         pub control: ControlData,
-
-        #[serde(default)]
-        pub media: MediaData,
     }
 
-    impl Participant {
-        pub fn publishes(&self) -> bool {
-            self.control.left_at.is_none() && self.media.video.is_some()
-        }
-    }
-
-    #[derive(Debug, Deserialize)]
+    #[derive(Clone, Debug, Deserialize)]
     pub struct ControlData {
         pub left_at: Option<String>,
     }
 
-    #[derive(Debug, Default, Deserialize)]
-    pub struct MediaData {
-        pub video: Option<MediaSessionState>,
-        #[allow(dead_code)]
-        pub screen: Option<MediaSessionState>,
-    }
-
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
-    pub struct MediaSessionState {
-        pub video: bool,
-        pub audio: bool,
+    pub struct LiveKitData {
+        pub token: String,
+        pub public_url: String,
     }
 
     #[derive(Debug, Deserialize)]
