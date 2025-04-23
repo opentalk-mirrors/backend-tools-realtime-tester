@@ -1,8 +1,8 @@
 [controller]
-# host-port of the controller 
+# Host and port of the controller
 domain = "localhost:8000"
 
-# Optional flag to use http/ws instead of their TLS counterparts
+# Optional: Use HTTP/WS instead of HTTPS/WSS
 #insecure = false
 
 [auth]
@@ -12,37 +12,35 @@ client_id = "StressTester"
 client_secret = "Abc123"
 
 # Direct access grant credentials
-# Login details of the user to use for the stress test
+# Login details of the user used in the stress test
 username = "test"
 password = "test"
 
-# The stress test settings
 [stress]
-# Amount of rooms to connect to
+# Delay (in milliseconds) before participants join
+#join_delay_ms = 0
+
+# Number of rooms to connect to
 rooms = 1
-# Check for existing rooms to use
+
+# Whether to reuse existing rooms if available
 reuse_existing_rooms = true
 
-# How many partitipants per room
+# Number of participants per room
 participants_per_room = 1
 
-# Should webrtc be used
-without_media = false
-
-# Optional, if chat messages per participant should be and how often
-#chat_message_delta_secs = 10
-
-# How much random jitter to introduce in between sending chat messages
-#chat_message_jitter = 0.1
-
-# How many participants in a room should send audio
+# Number of participants per room who should send audio
 unmuted_per_room = 1
 
-# ICE servers to use for webrtc sessions
-# See https://docs.rs/webrtc/latest/webrtc/ice_transport/ice_server/struct.RTCIceServer.html
-# When using servers without authentication (e.g. only stun) username, credential must still be set to any some non-zero length string
-[[stress.ice_server]]
-urls = ["stun:stun.example.org", "turn:stun.example.org"]
-username = "alice"
-credential = "hunter2"
-credential_type = "Password"
+# Optional: Prefix for the names of participants in the room
+#name_prefix = "Stress Test Participant"
+
+# Optional: Skip LiveKit connection and only test the controller
+#without_media = false
+
+# Optional: Interval in seconds between sending chat message
+#chat_message_delta_secs = 0
+
+# Optional: Jitter percentage (0.0 - 1.0) applied to delta
+# Actual interval = delta * (1 ± jitter), randomly distributed
+#chat_message_jitter = 0.0
