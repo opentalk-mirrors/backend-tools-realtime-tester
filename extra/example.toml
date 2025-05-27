@@ -44,3 +44,10 @@ unmuted_per_room = 1
 # Optional: Jitter percentage (0.0 - 1.0) applied to delta
 # Actual interval = delta * (1 ± jitter), randomly distributed
 #chat_message_jitter = 0.0
+
+# How long the metrics endpoint is available after a shutdown event has been received (in seconds)
+#endpoint_timeout_secs = 90
+#
+# [metrics]
+# 
+# address = "0.0.0.0:9100"

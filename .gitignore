@@ -45,3 +45,6 @@ fabric.properties
 # Local History for Visual Studio Code
 .history/
 
+# NixOS development environment
+flake.nix
+flake.lock

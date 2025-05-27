@@ -1,325 +1,360 @@
-use std::{collections::BTreeMap, fmt::Write, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    ops::Deref,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use anyhow::Result;
 use axum::routing::get;
-use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
-use slotmap::{DefaultKey, SlotMap};
+use parking_lot::Mutex;
 use webrtc::{
     ice_transport::ice_connection_state::RTCIceConnectionState,
     peer_connection::peer_connection_state::RTCPeerConnectionState,
 };
 
+use crate::summary::Summary;
+
 #[derive(Default)]
 pub struct GlobalStatus {
-    pub participants: Mutex<Vec<ParticipantStatus>>,
+    pub inner: Mutex<InnerGlobalStatus>,
 }
 
-impl GlobalStatus {
-    pub fn has_subscribe(&self, index: usize, key: DefaultKey) -> bool {
-        self.participants
-            .lock()
-            .get(index)
-            .map(|p| p.subscribe_status.contains_key(key))
-            .unwrap_or_default()
-    }
-
-    pub fn participant(&self, index: usize) -> MappedMutexGuard<'_, ParticipantStatus> {
-        MutexGuard::map(self.participants.lock(), |p| &mut p[index])
-    }
-
-    pub fn publish_status(&self, index: usize) -> MappedMutexGuard<'_, WebRtcStatus> {
-        MappedMutexGuard::map(self.participant(index), |p| &mut p.publish_status)
-    }
-
-    pub fn update_subscribe(
-        &self,
-        index: usize,
-        key: DefaultKey,
-        f: impl FnOnce(&mut WebRtcStatus),
-    ) {
-        let mut lock = self.participants.lock();
-        if let Some(status) = lock.get_mut(index) {
-            if let Some(status) = status.subscribe_status.get_mut(key) {
-                f(status);
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn add_subscribe(&self, index: usize) -> DefaultKey {
-        let mut lock = self.participants.lock();
-        let status = lock.get_mut(index).unwrap();
-
-        status.subscribe_status.insert(WebRtcStatus {
-            created: true,
-            webrtcup: false,
-            receiving: false,
-            ice_connection_state: RTCIceConnectionState::Unspecified,
-            peer_connection_state: RTCPeerConnectionState::Unspecified,
-        })
-    }
-
-    pub fn remove_subscribe(&self, index: usize, key: DefaultKey) {
-        let mut lock = self.participants.lock();
-        if let Some(status) = lock.get_mut(index) {
-            status.subscribe_status.remove(key);
-        }
-    }
-}
-
-#[derive(Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ParticipantStatus {
-    pub connected: bool,
-    pub joined: bool,
-
-    pub error: Option<String>,
-
-    pub publish_status: WebRtcStatus,
-    pub subscribe_status: SlotMap<DefaultKey, WebRtcStatus>,
+    pub connection: WebRtcStatus,
+    pub joined_state: JoinedState,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
+pub struct InnerGlobalStatus {
+    pub participants: BTreeMap<u64, ParticipantStatus>,
+    pub errors: HashMap<String, u64>,
+    pub rooms: u64,
+}
+
+impl InnerGlobalStatus {
+    pub fn insert_or_get_participant(
+        &mut self,
+        index: u64,
+        joined_state: Option<JoinedState>,
+    ) -> &mut ParticipantStatus {
+        self.participants
+            .entry(index)
+            .or_insert_with(|| ParticipantStatus {
+                connection: WebRtcStatus::default(),
+                joined_state: joined_state
+                    .expect("joined state must be given when there's no participant in map"),
+            })
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub enum JoinedState {
+    #[default]
+    Unspecified,
+    Pending,
+    Connected,
+    Disconnected,
+    Failed,
+}
+
+impl From<RTCIceConnectionState> for JoinedState {
+    fn from(val: RTCIceConnectionState) -> JoinedState {
+        match val {
+            RTCIceConnectionState::Unspecified => JoinedState::Unspecified,
+            RTCIceConnectionState::New | RTCIceConnectionState::Checking => JoinedState::Pending,
+            RTCIceConnectionState::Connected => JoinedState::Connected,
+            RTCIceConnectionState::Closed
+            | RTCIceConnectionState::Disconnected
+            | RTCIceConnectionState::Completed => JoinedState::Disconnected,
+            RTCIceConnectionState::Failed => JoinedState::Failed,
+        }
+    }
+}
+
+impl From<RTCPeerConnectionState> for JoinedState {
+    fn from(val: RTCPeerConnectionState) -> JoinedState {
+        match val {
+            RTCPeerConnectionState::Unspecified => JoinedState::Unspecified,
+            RTCPeerConnectionState::Connecting | RTCPeerConnectionState::New => {
+                JoinedState::Pending
+            }
+            RTCPeerConnectionState::Connected => JoinedState::Connected,
+            RTCPeerConnectionState::Closed | RTCPeerConnectionState::Disconnected => {
+                JoinedState::Disconnected
+            }
+            RTCPeerConnectionState::Failed => JoinedState::Failed,
+        }
+    }
+}
+
+pub struct PrometheusState {
+    registry: prometheus::Registry,
+    ice_connections: TestingStatus,
+    peer_connections: TestingStatus,
+    participants: SignalingState,
+    rooms: prometheus::Counter,
+}
+
+#[derive(Debug)]
+pub struct SignalingState {
+    pending: prometheus::Counter,
+    connected: prometheus::Counter,
+    disconnected: prometheus::Counter,
+    failed: prometheus::Counter,
+    successful: prometheus::Counter,
+}
+
+impl SignalingState {
+    pub fn register(&self, registry: &mut prometheus::Registry) -> Result<()> {
+        registry.register(Box::new(self.pending.clone()))?;
+        registry.register(Box::new(self.connected.clone()))?;
+        registry.register(Box::new(self.disconnected.clone()))?;
+        registry.register(Box::new(self.failed.clone()))?;
+        registry.register(Box::new(self.successful.clone()))?;
+
+        Ok(())
+    }
+}
+
+impl Default for SignalingState {
+    fn default() -> Self {
+        Self {
+            pending: prometheus::Counter::new(
+                "signaling_pending",
+                "The total amount of signaling connections about to connect",
+            )
+            .unwrap(),
+            connected: prometheus::Counter::new(
+                "signaling_connected",
+                "The total amount of signaling connections that are connected",
+            )
+            .unwrap(),
+            disconnected: prometheus::Counter::new(
+                "signaling_disconnected",
+                "The total amount of signaling connections that are disconnected",
+            )
+            .unwrap(),
+            failed: prometheus::Counter::new(
+                "signaling_failed",
+                "The total amount of signaling connections whose connection failed",
+            )
+            .unwrap(),
+            successful: prometheus::Counter::new(
+                "signaling_successful",
+                "The total amount of signaling connections that are in a successful state",
+            )
+            .unwrap(),
+        }
+    }
+}
+
+impl From<&InnerGlobalStatus> for PrometheusState {
+    // The conversion is quite verbose
+    #[allow(clippy::too_many_lines)]
+    fn from(val: &InnerGlobalStatus) -> PrometheusState {
+        let state = PrometheusState::default();
+
+        let Summary {
+            signaling,
+            ice_connection,
+            peer_connection,
+            rooms,
+            errors: _,
+            total_expected_participants: _,
+        } = Summary::new(val);
+
+        state
+            .ice_connections
+            .established
+            .inc_by(ice_connection.connected as f64);
+        state
+            .ice_connections
+            .connected_failed
+            .inc_by(ice_connection.failed as f64);
+        state
+            .ice_connections
+            .connections_disconnected
+            .inc_by(ice_connection.disconnected as f64);
+        state
+            .ice_connections
+            .connection_pending
+            .inc_by(ice_connection.pending as f64);
+
+        let ice_successful = ice_connection.connected + ice_connection.disconnected;
+        state
+            .ice_connections
+            .connected_successful
+            .inc_by(ice_successful as f64);
+
+        state
+            .peer_connections
+            .established
+            .inc_by(peer_connection.connected as f64);
+        state
+            .peer_connections
+            .connected_failed
+            .inc_by(peer_connection.failed as f64);
+        state
+            .peer_connections
+            .connections_disconnected
+            .inc_by(peer_connection.disconnected as f64);
+        state
+            .peer_connections
+            .connection_pending
+            .inc_by(peer_connection.pending as f64);
+        let peer_successful = peer_connection.connected + peer_connection.disconnected;
+
+        state
+            .peer_connections
+            .connected_successful
+            .inc_by(peer_successful as f64);
+
+        state.participants.pending.inc_by(signaling.pending as f64);
+        state
+            .participants
+            .connected
+            .inc_by(signaling.connected as f64);
+        state
+            .participants
+            .disconnected
+            .inc_by(signaling.disconnected as f64);
+        state.participants.failed.inc_by(signaling.failed as f64);
+
+        let signaling_successful = signaling.connected + signaling.disconnected;
+        state
+            .participants
+            .successful
+            .inc_by(signaling_successful as f64);
+
+        state.rooms.inc_by(rooms as f64);
+
+        state
+    }
+}
+
+impl Default for PrometheusState {
+    fn default() -> Self {
+        let mut s = Self {
+            registry: prometheus::Registry::new(),
+            ice_connections: TestingStatus::new("ice"),
+            peer_connections: TestingStatus::new("peer"),
+            participants: SignalingState::default(),
+            rooms: prometheus::Counter::new("rooms", "The total amount of rooms").unwrap(),
+        };
+
+        s.ice_connections.register(&mut s.registry).unwrap();
+        s.peer_connections.register(&mut s.registry).unwrap();
+        s.participants.register(&mut s.registry).unwrap();
+        s.registry.register(Box::new(s.rooms.clone())).unwrap();
+
+        s
+    }
+}
+
+// Tracker for Status
+#[derive(Debug, Clone)]
+pub struct TestingStatus {
+    pub established: prometheus::Counter,
+    pub connected_successful: prometheus::Counter,
+    pub connected_failed: prometheus::Counter,
+    pub connections_disconnected: prometheus::Counter,
+    pub connection_pending: prometheus::Counter,
+}
+
+impl TestingStatus {
+    fn new(prefix: &str) -> Self {
+        Self {
+            established: prometheus::Counter::new(
+                format!("{prefix}_established"),
+                "All established connections",
+            )
+            .unwrap(),
+            connected_successful: prometheus::Counter::new(
+                format!("{prefix}_connected_successful"),
+                "All successful connections",
+            )
+            .unwrap(),
+            connected_failed: prometheus::Counter::new(
+                format!("{prefix}_connected_failed"),
+                "All failed connections",
+            )
+            .unwrap(),
+            connections_disconnected: prometheus::Counter::new(
+                format!("{prefix}_connections_disconnected"),
+                "All disconnected connections",
+            )
+            .unwrap(),
+            connection_pending: prometheus::Counter::new(
+                format!("{prefix}_connection_pending"),
+                "All pending connections",
+            )
+            .unwrap(),
+        }
+    }
+
+    pub fn register(&self, registry: &mut prometheus::Registry) -> Result<()> {
+        registry.register(Box::new(self.established.clone()))?;
+        registry.register(Box::new(self.connected_successful.clone()))?;
+        registry.register(Box::new(self.connected_failed.clone()))?;
+        registry.register(Box::new(self.connections_disconnected.clone()))?;
+        registry.register(Box::new(self.connection_pending.clone()))?;
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
 pub struct WebRtcStatus {
-    pub created: bool,
-    pub webrtcup: bool,
-    pub receiving: bool,
-    pub ice_connection_state: RTCIceConnectionState,
-    pub peer_connection_state: RTCPeerConnectionState,
+    pub ice_connection: Option<RTCIceConnectionState>,
+    pub peer_connection: Option<RTCPeerConnectionState>,
 }
 
-pub fn init(without_media: bool) -> Result<Arc<GlobalStatus>> {
+pub fn init(without_media: bool, address: SocketAddr) -> Arc<GlobalStatus> {
     let status = Arc::new(GlobalStatus::default());
 
     let s = status.clone();
-    thread::spawn(move || run(s, without_media));
+    thread::spawn(move || run(&s, without_media));
 
     let s = status.clone();
     tokio::spawn(async move {
-        let app = axum::Router::new().route("/metrics", get(move || get_metrics(s.clone())));
+        let app = axum::Router::new().route("/metrics", get(async move || get_metrics(&s)));
 
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:9100").await.unwrap();
-        axum::serve(listener, app).await.unwrap();
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(listener) => {
+                log::info!("Metrics-Server: Listening on {}", address);
+                axum::serve(listener, app).await.unwrap();
+            }
+            Err(e) => {
+                log::error!("Metric server could not be started: {e}");
+                return;
+            }
+        };
     });
 
-    Ok(status)
+    status
 }
 
-fn run(status: Arc<GlobalStatus>, without_media: bool) -> ! {
+fn run(status: &Arc<GlobalStatus>, _without_media: bool) -> ! {
     loop {
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_secs(2));
+        let summary = Summary::new(status.inner.lock().deref());
 
-        let state = status.participants.lock();
-
-        let Metrics {
-            errors,
-            participant_error,
-            websocket_connections,
-            rooms_joined,
-            webrtc_publish_created,
-            webrtc_publish_up,
-            webrtc_publish_receiving,
-            ice_connection_states,
-            peer_connection_states,
-            webrtc_subscription_created,
-            webrtc_subscription_up,
-            webrtc_subscription_receiving,
-        } = collect_metrics(&state);
-
-        println!();
-        println!(
-            "Status update:\n\
-            Participants error'd:     {participant_error}\n\
-            Websocket connections:    {websocket_connections}\n\
-            Room joined:              {rooms_joined}"
-        );
-
-        if !without_media {
-            println!(
-                "WebRTC publish created:        {webrtc_publish_created}\n\
-                WebRTC publish up:              {webrtc_publish_up}\n\
-                WebRTC publish receiving:       {webrtc_publish_receiving}\n\
-                WebRTC subscriptions created:   {webrtc_subscription_created}\n\
-                WebRTC subscriptions up:        {webrtc_subscription_up}\n\
-                WebRTC subscriptions receiving: {webrtc_subscription_receiving}"
-            );
-
-            println!("\nICE connection states:");
-            for (state, n) in ice_connection_states {
-                let state = RTCIceConnectionState::from(state);
-
-                println!("  {state:?}:\t{n}");
-            }
-            println!("\nPeer connection states:");
-            for (state, n) in peer_connection_states {
-                let state = RTCPeerConnectionState::from(state);
-
-                println!("  {state:?}:\t{n}");
-            }
-        }
-
-        for (e, n) in errors {
-            println!("\nGot following error on {n} participants:\n{e}");
-        }
+        log::info!("--------- START ---------");
+        log::info!("{summary}");
+        log::info!("---------- END ----------");
     }
 }
 
-struct Metrics<'i> {
-    errors: BTreeMap<&'i str, u32>,
-    participant_error: i32,
-    websocket_connections: i32,
-    rooms_joined: i32,
-    webrtc_publish_created: i32,
-    webrtc_publish_up: i32,
-    webrtc_publish_receiving: i32,
-    ice_connection_states: BTreeMap<u8, u32>,
-    peer_connection_states: BTreeMap<u8, u32>,
-    webrtc_subscription_created: i32,
-    webrtc_subscription_up: i32,
-    webrtc_subscription_receiving: i32,
-}
+fn get_metrics(s: &Arc<GlobalStatus>) -> String {
+    let prometheus_state = PrometheusState::from(s.inner.lock().deref());
+    let encoder = prometheus::TextEncoder::new();
+    let mut buffer = String::new();
+    let metric_families = prometheus_state.registry.gather();
+    encoder.encode_utf8(&metric_families, &mut buffer).unwrap();
 
-fn collect_metrics(last_state: &Vec<ParticipantStatus>) -> Metrics {
-    let mut errors: BTreeMap<&str, u32> = BTreeMap::new();
-
-    let mut participant_error = 0;
-
-    let mut websocket_connections = 0;
-    let mut rooms_joined = 0;
-
-    let mut webrtc_publish_created = 0;
-    let mut webrtc_publish_up = 0;
-    let mut webrtc_publish_receiving = 0;
-
-    let mut ice_connection_states: BTreeMap<u8, u32> = BTreeMap::new();
-    let mut peer_connection_states: BTreeMap<u8, u32> = BTreeMap::new();
-
-    let mut webrtc_subscription_created = 0;
-    let mut webrtc_subscription_up = 0;
-    let mut webrtc_subscription_receiving = 0;
-
-    for p in last_state {
-        if let Some(e) = &p.error {
-            participant_error += 1;
-            *errors.entry(e.as_str()).or_default() += 1;
-            continue;
-        }
-
-        if !p.connected {
-            continue;
-        }
-
-        websocket_connections += 1;
-
-        if p.joined {
-            rooms_joined += 1;
-        }
-
-        if p.publish_status.created {
-            webrtc_publish_created += 1;
-        }
-
-        if p.publish_status.webrtcup {
-            webrtc_publish_up += 1;
-        }
-
-        if p.publish_status.receiving {
-            webrtc_publish_receiving += 1;
-        }
-
-        *ice_connection_states
-            .entry(p.publish_status.ice_connection_state as u8)
-            .or_default() += 1;
-
-        *peer_connection_states
-            .entry(p.publish_status.peer_connection_state as u8)
-            .or_default() += 1;
-
-        for sub in p.subscribe_status.values() {
-            if sub.created {
-                webrtc_subscription_created += 1;
-            }
-
-            if sub.webrtcup {
-                webrtc_subscription_up += 1;
-            }
-
-            if sub.receiving {
-                webrtc_subscription_receiving += 1;
-            }
-
-            *ice_connection_states
-                .entry(sub.ice_connection_state as u8)
-                .or_default() += 1;
-            *peer_connection_states
-                .entry(sub.peer_connection_state as u8)
-                .or_default() += 1;
-        }
-    }
-
-    Metrics {
-        errors,
-        participant_error,
-        websocket_connections,
-        rooms_joined,
-        webrtc_publish_created,
-        webrtc_publish_up,
-        webrtc_publish_receiving,
-        ice_connection_states,
-        peer_connection_states,
-        webrtc_subscription_created,
-        webrtc_subscription_up,
-        webrtc_subscription_receiving,
-    }
-}
-
-async fn get_metrics(s: Arc<GlobalStatus>) -> String {
-    let Metrics {
-        errors: _,
-        participant_error: _,
-        websocket_connections,
-        rooms_joined,
-        webrtc_publish_created,
-        webrtc_publish_up,
-        webrtc_publish_receiving,
-        ice_connection_states,
-        peer_connection_states,
-        webrtc_subscription_created,
-        webrtc_subscription_up,
-        webrtc_subscription_receiving,
-    } = collect_metrics(&s.participants.lock());
-
-    let mut dyn_metrics = String::new();
-
-    for (state, n) in ice_connection_states {
-        let state = RTCIceConnectionState::from(state);
-
-        writeln!(
-            &mut dyn_metrics,
-            "ice_connection_state{{state=\"{state}\"}} {n}"
-        )
-        .unwrap();
-    }
-
-    for (state, n) in peer_connection_states {
-        let state = RTCPeerConnectionState::from(state);
-
-        writeln!(
-            &mut dyn_metrics,
-            "peer_connection_state{{state=\"{state}\"}} {n}"
-        )
-        .unwrap();
-    }
-
-    format!(
-        "{dyn_metrics}\
-        websocket_connections {websocket_connections}\n\
-        participants_joined {rooms_joined}\n\
-        webrtc_publish_created {webrtc_publish_created}\n\
-        webrtc_publish_up {webrtc_publish_up}\n\
-        webrtc_publish_receiving {webrtc_publish_receiving}\n\
-        webrtc_subscription_created {webrtc_subscription_created}\n\
-        webrtc_subscription_up {webrtc_subscription_up}\n\
-        webrtc_subscription_receiving {webrtc_subscription_receiving}\n\
-        "
-    )
+    buffer
 }

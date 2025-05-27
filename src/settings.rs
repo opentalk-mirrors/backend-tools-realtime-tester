@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use config::{Config, ConfigError, Environment, File, FileFormat};
 use openidconnect::{ClientId, ClientSecret, IssuerUrl, ResourceOwnerUsername};
 use serde::Deserialize;
@@ -8,6 +10,8 @@ pub struct Settings {
     pub auth: AuthSettings,
     pub controller: ControllerSettings,
     pub stress: Stress,
+    #[serde(default)]
+    pub metrics: Metrics,
 }
 
 impl Settings {
@@ -52,7 +56,6 @@ pub struct Stress {
     pub rooms: usize,
     pub reuse_existing_rooms: bool,
     pub participants_per_room: usize,
-    pub unmuted_per_room: usize,
 
     #[serde(default)]
     pub without_media: bool,
@@ -62,8 +65,33 @@ pub struct Stress {
     pub chat_message_jitter: f32,
     #[serde(default)]
     pub ice_server: Vec<RTCIceServer>,
+
+    #[serde(default = "default_endpoint_timeout")]
+    pub endpoint_timeout_secs: u64,
+}
+
+fn default_endpoint_timeout() -> u64 {
+    90
 }
 
 fn default_name_prefix() -> String {
     "Stress Test Participant".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Metrics {
+    #[serde(default = "default_address")]
+    pub address: SocketAddr,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            address: default_address(),
+        }
+    }
+}
+
+fn default_address() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 9100))
 }

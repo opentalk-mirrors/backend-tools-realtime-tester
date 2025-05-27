@@ -8,9 +8,9 @@ use openidconnect::{
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::settings::Settings;
+use crate::{settings::Settings, Room};
 
 pub struct HttpClient {
     settings: Arc<Settings>,
@@ -26,6 +26,8 @@ impl HttpClient {
     pub async fn discover(settings: &Arc<Settings>) -> Result<Self> {
         let client = reqwest::Client::new();
 
+        log::debug!("Trying to fetch OIDC Discovery...");
+
         let metadata = openidconnect::core::CoreProviderMetadata::discover_async(
             settings.auth.issuer.clone(),
             async_http_client(client.clone()),
@@ -39,6 +41,8 @@ impl HttpClient {
             Some(settings.auth.client_secret.clone()),
             // None,
         );
+
+        log::debug!("Creating exchange credentials request");
 
         let response = oidc
             .exchange_password(
@@ -58,9 +62,13 @@ impl HttpClient {
             controller_insecure: settings.controller.insecure,
         };
 
+        log::debug!("Attempting to log in...");
+
         this.login(response.access_token().secret())
             .await
             .context("Failed to login to controller")?;
+
+        log::debug!("Logged in.");
 
         Ok(this)
     }
@@ -176,7 +184,7 @@ impl HttpClient {
     }
 
     // Create a room and return it's id
-    pub async fn create_room(&self) -> Result<String> {
+    pub async fn create_room(&self) -> Result<Arc<Mutex<Room>>> {
         let url = self.make_controller_url("v1/rooms");
 
         let response = self
@@ -186,7 +194,10 @@ impl HttpClient {
         if response.status().is_success() {
             let room = response.json::<RoomResource>().await?;
 
-            Ok(room.id)
+            Ok(Arc::new(Mutex::new(Room {
+                name: room.id,
+                ..Default::default()
+            })))
         } else {
             bail!(
                 "Unexpected status when trying to create room, {}",
@@ -198,8 +209,8 @@ impl HttpClient {
     /// Request a signaling ticket with the given DTMF digits `id` and `pin`
     ///
     /// The ticket is then used to establish a websocket connection
-    pub async fn start(&self, room: &str) -> Result<String> {
-        let url = self.make_controller_url(format!("v1/rooms/{room}/start"));
+    pub async fn start(&self, room: Arc<Mutex<Room>>) -> Result<String> {
+        let url = self.make_controller_url(format!("v1/rooms/{}/start", room.lock().await.name));
 
         let response = self
             .send_authorized(|client| client.post(&url).json(&serde_json::json!({})))
@@ -244,6 +255,7 @@ struct PaginationQuery {
     page: i64,
 }
 
+#[allow(clippy::type_complexity)]
 fn async_http_client(
     client: reqwest::Client,
 ) -> impl Fn(

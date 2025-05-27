@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io::Cursor,
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
@@ -7,9 +6,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use slotmap::DefaultKey;
 use tokio::{
-    sync::{mpsc, Notify},
+    sync::{mpsc, watch},
     time::{interval, sleep},
 };
 use webrtc::{
@@ -39,7 +37,7 @@ use webrtc::{
     track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
 };
 
-use crate::status::GlobalStatus;
+use crate::status::{self, GlobalStatus};
 
 /// Message sent from the publishing task to the signaling task
 #[derive(Debug)]
@@ -50,14 +48,7 @@ pub enum MediaToSignalingMessage {
         candidate: String,
     },
     EndOfCandidates(Target),
-
-    MediaReceived {
-        participant_id: String,
-        #[allow(dead_code)]
-        media_type: String,
-    },
-
-    Disconnected(Target),
+    Disconnected,
 }
 
 #[derive(Debug)]
@@ -65,12 +56,11 @@ pub enum Target {
     /// Targeting the publish webrtc stream
     Publish,
     /// Targeting the subscribe webrtcstream for the given participant_id
-    Subscribe(DefaultKey, String),
+    Subscribe,
 }
 
 pub struct MediaPipeline {
     status: Arc<GlobalStatus>,
-    index: usize,
 
     api: API,
     config: RTCConfiguration,
@@ -78,7 +68,7 @@ pub struct MediaPipeline {
     tx: mpsc::UnboundedSender<MediaToSignalingMessage>,
 
     publish: Option<RTCPeerConnection>,
-    subscriptions: HashMap<String, Subscription>,
+    pub subscriptions: Option<RTCPeerConnection>,
 }
 
 impl Drop for MediaPipeline {
@@ -89,8 +79,8 @@ impl Drop for MediaPipeline {
             connections.push(publish);
         }
 
-        for (_, sub) in self.subscriptions.drain() {
-            connections.push(sub.pc);
+        if let Some(pc) = self.subscriptions.take() {
+            connections.push(pc);
         }
 
         if !connections.is_empty() {
@@ -103,16 +93,10 @@ impl Drop for MediaPipeline {
     }
 }
 
-struct Subscription {
-    pc: RTCPeerConnection,
-    key: DefaultKey,
-}
-
 impl MediaPipeline {
     pub fn new(
         status: Arc<GlobalStatus>,
-        ice_server: Vec<RTCIceServer>,
-        index: usize,
+        ice_servers: Vec<RTCIceServer>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<MediaToSignalingMessage>)> {
         // Create a MediaEngine object to configure the supported codec
         let mut m = MediaEngine::default();
@@ -122,7 +106,7 @@ impl MediaPipeline {
         let video_rtcp_feedback = vec![
             RTCPFeedback {
                 typ: "goog-remb".to_owned(),
-                parameter: "".to_owned(),
+                parameter: String::new(),
             },
             RTCPFeedback {
                 typ: "ccm".to_owned(),
@@ -130,7 +114,7 @@ impl MediaPipeline {
             },
             RTCPFeedback {
                 typ: "nack".to_owned(),
-                parameter: "".to_owned(),
+                parameter: String::new(),
             },
             RTCPFeedback {
                 typ: "nack".to_owned(),
@@ -142,9 +126,9 @@ impl MediaPipeline {
             RTCRtpCodecParameters {
                 capability: RTCRtpCodecCapability {
                     mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
+                    clock_rate: 90_000,
                     channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
+                    sdp_fmtp_line: String::new(),
                     rtcp_feedback: video_rtcp_feedback.clone(),
                 },
                 payload_type: 96,
@@ -157,9 +141,9 @@ impl MediaPipeline {
             RTCRtpCodecParameters {
                 capability: RTCRtpCodecCapability {
                     mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: 48000,
+                    clock_rate: 48_000,
                     channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_string(),
                     rtcp_feedback: vec![],
                 },
                 payload_type: 111,
@@ -185,7 +169,7 @@ impl MediaPipeline {
 
         // Prepare the configuration
         let config = RTCConfiguration {
-            ice_servers: ice_server,
+            ice_servers,
             bundle_policy: RTCBundlePolicy::MaxBundle,
             ..Default::default()
         };
@@ -195,28 +179,26 @@ impl MediaPipeline {
         Ok((
             Self {
                 status,
-                index,
                 api,
                 config,
                 publish: None,
                 tx,
-                subscriptions: HashMap::new(),
+                subscriptions: None,
             },
             rx,
         ))
     }
 
-    pub fn status_key_of_subscription(&self, id: &str) -> Option<DefaultKey> {
-        self.subscriptions.get(id).map(|s| s.key)
-    }
-
     /// Instruct the media task to create a publish webrtc object
-    pub async fn create_publish(&mut self) -> Result<String> {
+    #[allow(clippy::too_many_lines)]
+    pub async fn create_publish(&mut self, index: u64) -> Result<String> {
+        const MTU: usize = 1500;
+
         let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
 
-        let notify_tx = Arc::new(Notify::new());
-        let notify_video = notify_tx.clone();
-        let notify_audio = notify_tx.clone();
+        let state = watch::channel(RTCPeerConnectionState::New).0;
+        let notify_audio = state.subscribe();
+        let notify_video = state.subscribe();
 
         let base_time = SystemTime::now();
 
@@ -239,14 +221,14 @@ impl MediaPipeline {
         // Before these packets are returned they are processed by interceptors. For things
         // like NACK this needs to be called.
         tokio::spawn(async move {
-            let mut rtcp_buf = vec![0u8; 1500];
+            let mut rtcp_buf = vec![0u8; MTU];
             while let Ok((_, _)) = rtp_sender.read(&mut rtcp_buf).await {}
             Result::<()>::Ok(())
         });
 
         tokio::spawn(async move {
             if let Err(e) = send_video_task(base_time, notify_video, video_track).await {
-                println!("Send video task failed: {e:?}");
+                log::warn!("Send video task failed: {e:?}");
             }
         });
 
@@ -269,40 +251,38 @@ impl MediaPipeline {
         // Before these packets are returned they are processed by interceptors. For things
         // like NACK this needs to be called.
         tokio::spawn(async move {
-            let mut rtcp_buf = vec![0u8; 1500];
+            let mut rtcp_buf = vec![0u8; MTU];
             while let Ok((_, _)) = rtp_sender.read(&mut rtcp_buf).await {}
             Result::<()>::Ok(())
         });
 
         tokio::spawn(async move {
             if let Err(e) = send_audio_task(base_time, notify_audio, audio_track).await {
-                println!("Send audio task failed, {e:?}");
+                log::warn!("Send audio task failed, {e:?}");
             }
         });
 
         // Set the handler for ICE connection state
         // This will notify you when the peer has connected/disconnected
         let status = self.status.clone();
-        let index = self.index;
         let mut disconnected_timeout = None;
         let tx = self.tx.clone();
         peer_connection.on_ice_connection_state_change(Box::new(
             move |connection_state: RTCIceConnectionState| {
-                use RTCIceConnectionState::*;
+                log::debug!("Publish ice connection state: {connection_state:?}");
+                let inner = &mut status.inner.lock();
+                inner
+                    .insert_or_get_participant(index, None)
+                    .connection
+                    .ice_connection = Some(connection_state);
 
-                status.publish_status(index).ice_connection_state = connection_state;
-
-                if matches!(connection_state, Connected | Failed) {
-                    notify_tx.notify_waiters();
-                }
-
-                if matches!(connection_state, Disconnected) {
+                if matches!(connection_state, RTCIceConnectionState::Disconnected) {
                     if disconnected_timeout.is_none() {
                         let tx = tx.clone();
 
                         disconnected_timeout = Some(tokio::spawn(async move {
                             sleep(Duration::from_secs(10)).await;
-                            let _ = tx.send(MediaToSignalingMessage::Disconnected(Target::Publish));
+                            let _ = tx.send(MediaToSignalingMessage::Disconnected);
                         }));
                     }
                 } else if let Some(disconnected_timeout) = disconnected_timeout.take() {
@@ -316,10 +296,17 @@ impl MediaPipeline {
         // Set the handler for Peer connection state
         // This will notify you when the peer has connected/disconnected
         let status = self.status.clone();
-        let index = self.index;
         peer_connection.on_peer_connection_state_change(Box::new(
             move |connection_state: RTCPeerConnectionState| {
-                status.publish_status(index).peer_connection_state = connection_state;
+                log::debug!("Publish peer connection state: {connection_state:?}");
+
+                let inner = &mut status.inner.lock();
+                inner
+                    .insert_or_get_participant(index, None)
+                    .connection
+                    .peer_connection = Some(connection_state);
+
+                state.send_replace(connection_state);
 
                 Box::pin(async {})
             },
@@ -332,7 +319,7 @@ impl MediaPipeline {
                 let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
                     MediaToSignalingMessage::Candidate {
                         target: Target::Publish,
-                        mline: candidate.sdp_mline_index.unwrap_or(0) as _,
+                        mline: candidate.sdp_mline_index.unwrap_or(0).into(),
                         candidate: candidate.candidate,
                     }
                 } else {
@@ -373,16 +360,14 @@ impl MediaPipeline {
     /// Send a SDP answer to a publish webrtc connection
     pub async fn receive_candidate(
         &self,
-        participant_id: Option<String>,
+        is_subscription: bool,
         candidate: String,
         mlineindex: u64,
     ) -> Result<()> {
-        let pc = if let Some(id) = participant_id {
-            &self
-                .subscriptions
-                .get(&id)
+        let pc = if is_subscription {
+            self.subscriptions
+                .as_ref()
                 .context("Tried to receive candidate for unknown subscription")?
-                .pc
         } else {
             self.publish
                 .as_ref()
@@ -396,123 +381,78 @@ impl MediaPipeline {
             username_fragment: None,
         })
         .await
-        .context("Failed to set remote description")
-    }
-
-    /// Send a SDP answer to a publish webrtc connection
-    pub async fn receive_end_of_candidates(
-        &self,
-        _participant_id: Option<String>,
-        _mlineindex: u64,
-    ) -> Result<()> {
-        // ?
-        Ok(())
+        .context("Failed to receive candidate")
     }
 
     /// Create a webrtc subscription
-    pub async fn create_subscribe(
-        &mut self,
-        participant_id: String,
-        offer: String,
-    ) -> Result<String> {
-        let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
+    pub async fn create_subscribe(&mut self, offer: String, index: u64) -> Result<String> {
+        log::trace!("create subscribe");
 
-        if let Some(sub) = self.subscriptions.remove(&participant_id) {
-            let connection = sub.pc;
-            self.status.remove_subscribe(self.index, sub.key);
+        let peer_connection = if let Some(pc) = &mut self.subscriptions {
+            pc
+        } else {
+            let peer_connection = self.api.new_peer_connection(self.config.clone()).await?;
 
-            tokio::spawn(async move {
-                let _ = connection.close().await;
-            });
-        }
+            let status = self.status.clone();
+            peer_connection.on_ice_connection_state_change(Box::new(
+                move |connection_state: RTCIceConnectionState| {
+                    log::debug!("Subscription ice state change {connection_state}");
 
-        let key = self.status.add_subscribe(self.index);
+                    let mut inner = status.inner.lock();
+                    inner
+                        .insert_or_get_participant(index, None)
+                        .connection
+                        .ice_connection = Some(connection_state);
 
-        // Allow us to receive 1 audio track, and 1 video track
-        peer_connection
-            .add_transceiver_from_kind(RTPCodecType::Audio, None)
-            .await?;
-        peer_connection
-            .add_transceiver_from_kind(RTPCodecType::Video, None)
-            .await?;
+                    Box::pin(async {})
+                },
+            ));
 
-        // Set the handler for ICE connection state
-        // This will notify you when the peer has connected/disconnected
-        let status = self.status.clone();
-        let index = self.index;
-        let id = participant_id.clone();
-        let mut disconnected_timeout = None;
-        let tx = self.tx.clone();
-        peer_connection.on_ice_connection_state_change(Box::new(
-            move |connection_state: RTCIceConnectionState| {
-                use RTCIceConnectionState::*;
+            let status = self.status.clone();
+            peer_connection.on_peer_connection_state_change(Box::new(
+                move |connection_state: RTCPeerConnectionState| {
+                    log::debug!("Subscription state change {connection_state}");
 
-                status.update_subscribe(index, key, |s| s.ice_connection_state = connection_state);
+                    let mut inner = status.inner.lock();
+                    inner
+                        .insert_or_get_participant(index, None)
+                        .connection
+                        .peer_connection = Some(connection_state);
 
-                if matches!(connection_state, Disconnected) {
-                    if disconnected_timeout.is_none() {
-                        let tx = tx.clone();
-                        let id = id.clone();
-                        let key = key;
-                        disconnected_timeout = Some(tokio::spawn(async move {
-                            sleep(Duration::from_secs(10)).await;
-                            let _ = tx.send(MediaToSignalingMessage::Disconnected(
-                                Target::Subscribe(key, id),
-                            ));
-                        }));
-                    }
-                } else if let Some(disconnected_timeout) = disconnected_timeout.take() {
-                    disconnected_timeout.abort();
-                }
+                    Box::pin(async {})
+                },
+            ));
 
-                Box::pin(async {})
-            },
-        ));
+            let on_ice_candidate_tx = self.tx.clone();
+            peer_connection.on_ice_candidate(Box::new(move |candidate| {
+                let on_ice_candidate_tx = on_ice_candidate_tx.clone();
+                Box::pin(async move {
+                    let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
+                        MediaToSignalingMessage::Candidate {
+                            target: Target::Subscribe,
+                            mline: candidate.sdp_mline_index.unwrap_or(0).into(),
+                            candidate: candidate.candidate,
+                        }
+                    } else {
+                        MediaToSignalingMessage::EndOfCandidates(Target::Subscribe)
+                    };
 
-        let status = self.status.clone();
-        let index = self.index;
-        peer_connection.on_peer_connection_state_change(Box::new(
-            move |connection_state: RTCPeerConnectionState| {
-                status.update_subscribe(index, key, |s| s.peer_connection_state = connection_state);
+                    let _ = on_ice_candidate_tx.send(msg);
+                })
+            }));
 
-                Box::pin(async {})
-            },
-        ));
+            let status = self.status.clone();
+            peer_connection.on_track(Box::new(move |track, _rtp_receiver, _rtp_transmitter| {
+                log::debug!("subscription on track {}", track.id());
 
-        let on_ice_candidate_tx = self.tx.clone();
-        let on_ice_candidate_participant_id = participant_id.clone();
-        let key_ = key;
-        peer_connection.on_ice_candidate(Box::new(move |candidate| {
-            let on_ice_candidate_tx = on_ice_candidate_tx.clone();
-            let on_ice_candidate_participant_id = on_ice_candidate_participant_id.clone();
-            Box::pin(async move {
-                let msg = if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
-                    MediaToSignalingMessage::Candidate {
-                        target: Target::Subscribe(key_, on_ice_candidate_participant_id),
-                        mline: candidate.sdp_mline_index.unwrap_or(0) as _,
-                        candidate: candidate.candidate,
-                    }
-                } else {
-                    MediaToSignalingMessage::EndOfCandidates(Target::Subscribe(
-                        key_,
-                        on_ice_candidate_participant_id,
-                    ))
-                };
+                let mut inner = status.inner.lock();
+                inner.insert_or_get_participant(index, Some(status::JoinedState::Connected));
 
-                let _ = on_ice_candidate_tx.send(msg);
-            })
-        }));
+                Box::pin(async move {})
+            }));
 
-        let on_track_tx = self.tx.clone();
-        let on_track_participant_id = participant_id.clone();
-        peer_connection.on_track(Box::new(move |track, _rtp_receiver, _rtp_transmitter| {
-            let _ = on_track_tx.send(MediaToSignalingMessage::MediaReceived {
-                participant_id: on_track_participant_id.clone(),
-                media_type: track.kind().to_string(),
-            });
-
-            Box::pin(async move {})
-        }));
+            self.subscriptions.insert(peer_connection)
+        };
 
         peer_connection
             .set_remote_description(
@@ -530,46 +470,31 @@ impl MediaPipeline {
             .set_local_description(answer.clone())
             .await?;
 
-        self.subscriptions.insert(
-            participant_id,
-            Subscription {
-                pc: peer_connection,
-                key,
-            },
-        );
-
         Ok(answer.sdp)
-    }
-
-    /// Remove a webrtc subscription
-    pub async fn remove_subscribe(&mut self, participant_id: String) -> Result<()> {
-        if let Some(sub) = self.subscriptions.remove(&participant_id) {
-            self.status.remove_subscribe(self.index, sub.key);
-        }
-
-        Ok(())
     }
 }
 
 async fn send_audio_task(
     _base_time: SystemTime,
-    notify_audio: Arc<Notify>,
+    mut notify_audio: watch::Receiver<RTCPeerConnectionState>,
     audio_track: Arc<TrackLocalStaticSample>,
 ) -> Result<()> {
+    const OGG_PAGE_DURATION: Duration = Duration::from_millis(20);
+
     let media_data = MediaData::get();
 
-    notify_audio.notified().await;
+    notify_audio
+        .wait_for(|c| *c == RTCPeerConnectionState::Connected)
+        .await?;
 
-    const OGG_PAGE_DURATION: Duration = Duration::from_millis(20);
     let mut ticker = interval(OGG_PAGE_DURATION);
 
     for _n in 0.. {
-        for (frame, duration) in media_data.audio.iter() {
+        for (frame, duration) in &media_data.audio {
             audio_track
                 .write_sample(&Sample {
                     data: frame.clone(),
                     duration: *duration,
-                    // timestamp: base_time + (OGG_PAGE_DURATION * n),
                     ..Default::default()
                 })
                 .await?;
@@ -583,22 +508,23 @@ async fn send_audio_task(
 
 async fn send_video_task(
     _base_time: SystemTime,
-    notify_video: Arc<Notify>,
+    mut notify_video: watch::Receiver<RTCPeerConnectionState>,
     video_track: Arc<TrackLocalStaticSample>,
 ) -> Result<()> {
     let media_data = MediaData::get();
 
-    notify_video.notified().await;
+    notify_video
+        .wait_for(|c| *c == RTCPeerConnectionState::Connected)
+        .await?;
 
     let mut ticker = interval(media_data.video_delta);
 
     for _n in 0.. {
-        for (frame, duration) in media_data.video_data.iter() {
+        for (frame, duration) in &media_data.video_data {
             video_track
                 .write_sample(&Sample {
                     data: frame.clone(),
                     duration: *duration,
-                    // timestamp: base_time + (media_datav * n), // TODO: ??
                     ..Default::default()
                 })
                 .await?;
@@ -663,9 +589,9 @@ impl MediaData {
         let reader = Cursor::new(IVF);
         let (mut ivf, header) = IVFReader::new(reader).unwrap();
 
-        let sleep_time = Duration::from_millis(
-            ((1000 * header.timebase_numerator) / header.timebase_denominator) as u64,
-        );
+        let sleep_time = Duration::from_millis(u64::from(
+            (1000 * header.timebase_numerator) / header.timebase_denominator,
+        ));
 
         while let Ok((frame, _header)) = ivf.parse_next_frame() {
             samples.push((frame.freeze(), Duration::from_secs(1)));
