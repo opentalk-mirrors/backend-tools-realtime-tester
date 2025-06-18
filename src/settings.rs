@@ -68,6 +68,9 @@ pub struct Stress {
 
     #[serde(default = "default_endpoint_timeout")]
     pub endpoint_timeout_secs: u64,
+
+    #[serde(default)]
+    pub with_recorder: bool,
 }
 
 fn default_endpoint_timeout() -> u64 {

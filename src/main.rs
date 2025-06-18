@@ -17,6 +17,7 @@ use webrtc::{
 
 mod http;
 mod media;
+mod recorder;
 mod room;
 mod settings;
 mod signaling;
