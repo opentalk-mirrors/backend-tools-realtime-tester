@@ -32,6 +32,9 @@ participants_per_room = 1
 # Number of participants per room who should send audio
 unmuted_per_room = 1
 
+# Whether or not the stress test should also test the recorder
+with_recorder = false
+
 # Optional: Prefix for the names of participants in the room
 #name_prefix = "Stress Test Participant"
 

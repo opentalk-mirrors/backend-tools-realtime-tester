@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    ops::Deref,
     sync::Arc,
     thread,
     time::Duration,
@@ -325,14 +324,13 @@ pub fn init(without_media: bool, address: SocketAddr) -> Arc<GlobalStatus> {
 
         match tokio::net::TcpListener::bind(address).await {
             Ok(listener) => {
-                log::info!("Metrics-Server: Listening on {}", address);
+                log::info!("Metrics-Server: Listening on {address}");
                 axum::serve(listener, app).await.unwrap();
             }
             Err(e) => {
                 log::error!("Metric server could not be started: {e}");
-                return;
             }
-        };
+        }
     });
 
     status
@@ -341,7 +339,7 @@ pub fn init(without_media: bool, address: SocketAddr) -> Arc<GlobalStatus> {
 fn run(status: &Arc<GlobalStatus>, _without_media: bool) -> ! {
     loop {
         thread::sleep(Duration::from_secs(2));
-        let summary = Summary::new(status.inner.lock().deref());
+        let summary = Summary::new(&status.inner.lock());
 
         log::info!("--------- START ---------");
         log::info!("{summary}");
@@ -350,7 +348,7 @@ fn run(status: &Arc<GlobalStatus>, _without_media: bool) -> ! {
 }
 
 fn get_metrics(s: &Arc<GlobalStatus>) -> String {
-    let prometheus_state = PrometheusState::from(s.inner.lock().deref());
+    let prometheus_state = PrometheusState::from(&*s.inner.lock());
     let encoder = prometheus::TextEncoder::new();
     let mut buffer = String::new();
     let metric_families = prometheus_state.registry.gather();
