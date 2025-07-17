@@ -1,6 +1,6 @@
-FROM git.opentalk.dev:5050/opentalk/backend/containers/rust:alpine3.19 AS Builder
+FROM rust:slim-trixie AS builder
 
-RUN apk add --no-cache musl-dev openssl-dev
+RUN apt --update -y full-upgrade && apt install -y --no-install-recommends build-essential
 
 WORKDIR /stress
 
@@ -20,12 +20,12 @@ COPY src src
 RUN touch src/main.rs
 RUN RUSTFLAGS=-Ctarget-feature=-crt-static cargo build --release
 
-FROM alpine:3.19
+FROM rust:slim-trixie
 
-RUN apk add --no-cache glib libssl3 libcrypto3 libgcc
+RUN apt --update -y full-upgrade
 
 WORKDIR /stress
 
-COPY --from=Builder /stress/target/release/k3k-stress .
+COPY --from=builder /stress/target/release/k3k-stress .
 
 ENTRYPOINT [ "./k3k-stress" ]

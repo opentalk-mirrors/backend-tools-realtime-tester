@@ -61,8 +61,8 @@ pub enum JoinedState {
 }
 
 impl From<RTCIceConnectionState> for JoinedState {
-    fn from(val: RTCIceConnectionState) -> JoinedState {
-        match val {
+    fn from(ice_connection_state: RTCIceConnectionState) -> JoinedState {
+        match ice_connection_state {
             RTCIceConnectionState::Unspecified => JoinedState::Unspecified,
             RTCIceConnectionState::New | RTCIceConnectionState::Checking => JoinedState::Pending,
             RTCIceConnectionState::Connected => JoinedState::Connected,
@@ -75,8 +75,8 @@ impl From<RTCIceConnectionState> for JoinedState {
 }
 
 impl From<RTCPeerConnectionState> for JoinedState {
-    fn from(val: RTCPeerConnectionState) -> JoinedState {
-        match val {
+    fn from(peer_connection_state: RTCPeerConnectionState) -> JoinedState {
+        match peer_connection_state {
             RTCPeerConnectionState::Unspecified => JoinedState::Unspecified,
             RTCPeerConnectionState::Connecting | RTCPeerConnectionState::New => {
                 JoinedState::Pending
@@ -154,7 +154,7 @@ impl Default for SignalingState {
 impl From<&InnerGlobalStatus> for PrometheusState {
     // The conversion is quite verbose
     #[allow(clippy::too_many_lines)]
-    fn from(val: &InnerGlobalStatus) -> PrometheusState {
+    fn from(status: &InnerGlobalStatus) -> PrometheusState {
         let state = PrometheusState::default();
 
         let Summary {
@@ -164,7 +164,7 @@ impl From<&InnerGlobalStatus> for PrometheusState {
             rooms,
             errors: _,
             total_expected_participants: _,
-        } = Summary::new(val);
+        } = Summary::new(status);
 
         state
             .ice_connections

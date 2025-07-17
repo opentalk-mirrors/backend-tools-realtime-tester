@@ -1,9 +1,20 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use futures::future::join_all;
-use http::HttpClient;
-use room::Room;
+use livekit::LiveKitClient;
+use livekit_protocol::ParticipantTracks;
+use openidconnect::ResourceOwnerPassword;
+use opentalk_client::{
+    AuthConfig, ControllerConfig, OpenTalkClient,
+    client::JoinResult,
+    config::{ClientConfig, DirectAccessCredentialsAuthConfig},
+    types::{
+        api::v1::rooms::RoomResource, common::users::DisplayName, signaling::recording::StreamKind,
+    },
+};
+use realtime_test_room::RealtimeTestRoom;
+use recorder::Recorder;
 use settings::Settings;
 use status::{JoinedState, WebRtcStatus};
 use tokio::{
@@ -15,12 +26,12 @@ use webrtc::{
     peer_connection::peer_connection_state::RTCPeerConnectionState,
 };
 
-mod http;
+mod livekit;
 mod media;
+mod realtime_test_room;
 mod recorder;
 mod room;
 mod settings;
-mod signaling;
 mod status;
 mod summary;
 
@@ -42,39 +53,46 @@ async fn main() -> Result<()> {
 
     log::debug!("Settings: {settings:?}");
 
-    let http_client = Arc::new(
-        HttpClient::discover(&settings)
-            .await
-            .context("Failed to create authenticated HTTP client")?,
+    let client = Arc::new(
+        opentalk_client::OpenTalkClient::create(ClientConfig {
+            auth: AuthConfig::DirectAccess(DirectAccessCredentialsAuthConfig {
+                issuer: settings.auth.issuer.clone(),
+                client_id: settings.auth.client_id.clone(),
+                client_secret: settings.auth.client_secret.clone(),
+                username: settings.auth.username.clone(),
+                password: ResourceOwnerPassword::new(settings.auth.password.clone()),
+            }),
+            controller: ControllerConfig {
+                domain: settings.controller.domain.clone(),
+                insecure: settings.controller.insecure,
+            },
+        })
+        .await?,
     );
 
     log::trace!("Created HTTP client, fetching rooms...");
 
     // Get existing rooms we could use
-    let mut rooms: Vec<Arc<Mutex<Room>>> = Vec::new();
+    let mut rooms: Vec<Arc<Mutex<RoomResource>>> = Vec::new();
     if settings.stress.reuse_existing_rooms {
-        let mut room_names = http_client.get_rooms(settings.stress.rooms).await?;
+        let mut room_names = client.get_rooms(settings.stress.rooms).await?;
         room_names.truncate(settings.stress.rooms);
         rooms = room_names
             .into_iter()
-            .map(|s| {
-                Arc::new(Mutex::new(Room {
-                    name: s,
-                    ..Default::default()
-                }))
-            })
+            .map(|room| Arc::new(Mutex::new(room)))
             .collect();
+
         log::info!("Reusing rooms:");
         for room in &rooms {
-            log::info!("{}", room.lock().await.name);
+            log::info!("{}", room.lock().await.id);
         }
     }
 
     // Create more rooms if needed
     while rooms.len() < settings.stress.rooms {
-        let new_room = http_client.create_room().await?;
-        log::info!("Created a new room {}", new_room.lock().await.name);
-        rooms.push(new_room);
+        let new_room = client.create_room(None, false, false, false).await?;
+        log::info!("Created a new room {}", new_room.id);
+        rooms.push(Arc::new(Mutex::new(new_room)));
     }
 
     status.inner.lock().rooms = rooms.len() as u64;
@@ -104,7 +122,7 @@ async fn main() -> Result<()> {
                 settings.clone(),
                 shutdown.subscribe(),
                 status.clone(),
-                http_client.clone(),
+                client.clone(),
                 index,
                 room.clone(),
             ));
@@ -136,9 +154,9 @@ async fn participant_task(
     settings: Arc<Settings>,
     shutdown: broadcast::Receiver<()>,
     status: Arc<status::GlobalStatus>,
-    http_client: Arc<http::HttpClient>,
+    client: Arc<OpenTalkClient>,
     index: u64,
-    room: Arc<Mutex<Room>>,
+    room: Arc<Mutex<RoomResource>>,
 ) {
     for i in 0.. {
         if !shutdown.is_empty() {
@@ -152,9 +170,9 @@ async fn participant_task(
 
         if let Err(e) = join_room_and_run_signaling(
             &settings,
+            client.clone(),
             &shutdown,
             &status,
-            &http_client,
             index,
             room.clone(),
         )
@@ -185,28 +203,89 @@ async fn participant_task(
 
 async fn join_room_and_run_signaling(
     settings: &Arc<Settings>,
+    client: Arc<OpenTalkClient>,
     shutdown: &broadcast::Receiver<()>,
     status: &Arc<status::GlobalStatus>,
-    http_client: &Arc<HttpClient>,
     index: u64,
-    room: Arc<Mutex<Room>>,
+    room: Arc<Mutex<RoomResource>>,
 ) -> Result<()> {
-    let ticket = http_client
-        .start(room.clone())
-        .await
-        .context("Failed to retrieve ticket to room")?;
+    let display_name =
+        DisplayName::from_str(&format!("{}-{}", settings.stress.name_prefix, index))?;
 
-    let mut signaling = signaling::Signaling::connect(
-        settings.clone(),
-        status.clone(),
-        shutdown.resubscribe(),
-        index,
-        ticket,
-        format!("{}-{}", settings.stress.name_prefix, index),
-        room,
-    )
-    .await
-    .context("failed to connect to signaling")?;
+    let room = client
+        .connect_as_user(display_name, room.lock().await.id, None, true)
+        .await?;
+
+    let mut room = match room {
+        JoinResult::InRoom(room) => {
+            log::trace!("In Room.");
+            room
+        }
+        JoinResult::InWaitingRoom(room) => {
+            log::trace!("In waiting room..");
+            room
+        }
+    };
+
+    let mut recording = BTreeSet::new();
+    {
+        let recording_api = room.recording_api().unwrap();
+        recording.insert(
+            recording_api
+                .streams()
+                .iter()
+                .find_map(|(id, target)| {
+                    if target.kind == StreamKind::Recording {
+                        Some(*id)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap(),
+        );
+    }
+
+    let mut realtime_test_room = RealtimeTestRoom::new(&mut room, settings.clone(), status)?;
+
+    if settings.stress.with_recorder {
+        realtime_test_room.recorder = Some(Recorder::new(recording));
+    }
+
+    let mut livekit: LiveKitClient;
+    let mut livekit_api = None;
+
+    if !settings.stress.without_media {
+        let (livekit_client, response) =
+            LiveKitClient::connect(realtime_test_room.room.livekit_api().unwrap().credentials())
+                .await
+                .context("livekit failed to connect")?;
+        livekit = livekit_client;
+
+        let api = livekit.livekit_api();
+
+        let offer = realtime_test_room
+            .media_handle
+            .create_publish(index)
+            .await?;
+
+        api.send_session_description_offer("offer".to_string(), offer)
+            .await;
+
+        api.send_add_track_request("video".to_string(), 1, 1, 1920, 1080)
+            .await;
+
+        api.send_add_track_request("audio".to_string(), 2, 0, 0, 0)
+            .await;
+
+        let participant = response.participant.as_ref().unwrap();
+        let mut room_data = realtime_test_room.room_data.lock().await;
+        room_data.participant_tracks.push(ParticipantTracks {
+            participant_sid: participant.sid.clone(),
+            track_sids: participant.tracks.iter().map(|t| t.sid.clone()).collect(),
+        });
+
+        livekit_api = Some(api);
+    }
 
     status.inner.lock().participants.insert(
         index,
@@ -216,8 +295,11 @@ async fn join_room_and_run_signaling(
         },
     );
 
-    signaling.run(index).await?;
-    signaling.close().await?;
+    realtime_test_room
+        .run(shutdown.resubscribe(), livekit_api, index)
+        .await?;
+
+    room.close().await?;
 
     Ok(())
 }
