@@ -1,16 +1,16 @@
 use core::fmt::Display;
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use openidconnect::{
-    reqwest::Error, AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse,
-    ResourceOwnerPassword,
+    AccessToken, HttpRequest, HttpResponse, OAuth2TokenResponse, ResourceOwnerPassword, Scope,
+    reqwest::Error,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{settings::Settings, Room};
+use crate::{Room, settings::Settings};
 
 pub struct HttpClient {
     settings: Arc<Settings>,
@@ -49,6 +49,7 @@ impl HttpClient {
                 &settings.auth.username,
                 &ResourceOwnerPassword::new(settings.auth.password.clone()),
             )
+            .add_scope(Scope::new(String::from("openid")))
             .request_async(async_http_client(client.clone()))
             .await
             .context("Failed to fetch access token using direct access grant")?;
@@ -99,6 +100,7 @@ impl HttpClient {
                 &self.settings.auth.username,
                 &ResourceOwnerPassword::new(self.settings.auth.password.clone()),
             )
+            .add_scope(Scope::new(String::from("openid")))
             .request_async(async_http_client(self.client.clone()))
             .await
             .context("Failed to fetch access token using direct access grant while refreshing access token")?;
