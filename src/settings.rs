@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use config::{Config, ConfigError, Environment, File, FileFormat};
 use openidconnect::{ClientId, ClientSecret, IssuerUrl, ResourceOwnerUsername};
+use opentalk_client::ControllerConfig;
 use serde::Deserialize;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
@@ -43,6 +44,15 @@ pub struct ControllerSettings {
     pub domain: String,
     #[serde(default)]
     pub insecure: bool,
+}
+
+impl From<ControllerSettings> for ControllerConfig {
+    fn from(settings: ControllerSettings) -> Self {
+        ControllerConfig {
+            domain: settings.domain,
+            insecure: settings.insecure,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

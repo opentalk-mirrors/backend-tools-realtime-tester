@@ -10,38 +10,17 @@ bytes = "1"
 parking_lot = "0.12"
 pretty_env_logger = "0.5"
 anyhow = "1"
-thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros"] }
-tt = { package = "tokio-tungstenite", version = "0.20.1", features = [
-  "rustls-tls-native-roots",
-] }
 serde = { version = "1", features = ["derive"] }
 config = { version = "0.13", default-features = false, features = ["toml"] }
-reqwest = { version = "0.11", features = ["json"] }
 futures = "0.3"
 serde_json = "1"
-types-common = { package = "opentalk-types-common", version = "0.35", features = [
-  "rand",
-  "serde",
-] }
-types-control = { package = "opentalk-types-signaling-control", version = "0.36", features = [
-  "serde",
-] }
-types-signaling = { package = "opentalk-types-signaling", version = "0.36", features = [
-  "rand",
-  "serde",
-] }
-types-signaling-livekit = { package = "opentalk-types-signaling-livekit", version = "0.37", features = [
-  "serde",
-] }
-types-signaling-recording = { package = "opentalk-types-signaling-recording", version = "0.36", features = [
-  "serde",
-] }
+opentalk-client = { package = "opentalk-client-signaling", version = "0.1" }
 rand = "0.9"
-openidconnect = "3"
+openidconnect = "4"
 log = "0.4"
 axum = "0.8"
 
 livekit-api = { version = "0.4.2", features = ["signal-client-tokio"] }
-livekit-protocol = { version = "0.3.8" }
+livekit-protocol = { version = "0.4.0" }
 prometheus = "0.14.0"

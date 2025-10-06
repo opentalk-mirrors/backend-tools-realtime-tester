@@ -81,8 +81,8 @@ impl Display for Summary {
 
 impl Summary {
     #[allow(clippy::too_many_lines)]
-    pub fn new(val: &InnerGlobalStatus) -> Self {
-        let ice_connected = val
+    pub fn new(status: &InnerGlobalStatus) -> Self {
+        let ice_connected = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -93,7 +93,7 @@ impl Summary {
                     == RTCIceConnectionState::Connected
             })
             .count();
-        let ice_pending = val
+        let ice_pending = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -105,7 +105,7 @@ impl Summary {
                 state == RTCIceConnectionState::New || state == RTCIceConnectionState::Checking
             })
             .count();
-        let ice_failed = val
+        let ice_failed = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -116,7 +116,7 @@ impl Summary {
                     == RTCIceConnectionState::Failed
             })
             .count();
-        let ice_disconnected = val
+        let ice_disconnected = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -130,7 +130,7 @@ impl Summary {
                     || state == RTCIceConnectionState::Closed
             })
             .count();
-        let peer_connected = val
+        let peer_connected = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -141,7 +141,7 @@ impl Summary {
                     == RTCPeerConnectionState::Connected
             })
             .count();
-        let peer_pending = val
+        let peer_pending = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -153,7 +153,7 @@ impl Summary {
                 state == RTCPeerConnectionState::New || state == RTCPeerConnectionState::Connecting
             })
             .count();
-        let peer_failed = val
+        let peer_failed = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -164,7 +164,7 @@ impl Summary {
                     == RTCPeerConnectionState::Failed
             })
             .count();
-        let peer_disconnected = val
+        let peer_disconnected = status
             .participants
             .iter()
             .filter(|(_, state)| {
@@ -178,22 +178,22 @@ impl Summary {
             })
             .count();
 
-        let signaling_pending = val
+        let signaling_pending = status
             .participants
             .iter()
             .filter(|(_, state)| state.joined_state == JoinedState::Pending)
             .count();
-        let signaling_connected = val
+        let signaling_connected = status
             .participants
             .iter()
             .filter(|(_, state)| state.joined_state == JoinedState::Connected)
             .count();
-        let signaling_disconnected = val
+        let signaling_disconnected = status
             .participants
             .iter()
             .filter(|(_, state)| state.joined_state == JoinedState::Disconnected)
             .count();
-        let signaling_failed = val
+        let signaling_failed = status
             .participants
             .iter()
             .filter(|(_, state)| state.joined_state == JoinedState::Failed)
@@ -201,7 +201,7 @@ impl Summary {
 
         let mut errors = Vec::new();
 
-        for (error_text, occurrences) in &val.errors {
+        for (error_text, occurrences) in &status.errors {
             errors.push(format!("Participant task restarted {occurrences} times, because of the following error: {error_text}"));
         }
 
@@ -225,8 +225,8 @@ impl Summary {
                 failed: peer_failed,
             },
             errors,
-            rooms: val.rooms,
-            total_expected_participants: val.participants.len() as u64,
+            rooms: status.rooms,
+            total_expected_participants: status.participants.len() as u64,
         }
     }
 }
