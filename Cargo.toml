@@ -11,6 +11,14 @@ parking_lot = "0.12"
 pretty_env_logger = "0.5"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros"] }
+tt = { package = "tokio-tungstenite", version = "0.20.1", features = [
+  "rustls-tls-native-roots",
+  # "rustls",
+] }
+
+tt0270 = { package = "tokio-tungstenite", version = "0.27.0", features = [
+  "rustls-tls-native-roots",
+] }
 serde = { version = "1", features = ["derive"] }
 config = { version = "0.15", default-features = false, features = ["toml"] }
 futures = "0.3"
