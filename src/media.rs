@@ -12,9 +12,9 @@ use tokio::{
 };
 use webrtc::{
     api::{
+        API, APIBuilder,
         interceptor_registry::register_default_interceptors,
-        media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8},
-        APIBuilder, API,
+        media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
     },
     ice_transport::{
         ice_candidate::RTCIceCandidateInit, ice_connection_state::RTCIceConnectionState,
@@ -22,19 +22,19 @@ use webrtc::{
     },
     interceptor::registry::Registry,
     media::{
-        io::{ivf_reader::IVFReader, ogg_reader::OggReader},
         Sample,
+        io::{ivf_reader::IVFReader, ogg_reader::OggReader},
     },
     peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-        policy::bundle_policy::RTCBundlePolicy, sdp::session_description::RTCSessionDescription,
-        RTCPeerConnection,
+        RTCPeerConnection, configuration::RTCConfiguration,
+        peer_connection_state::RTCPeerConnectionState, policy::bundle_policy::RTCBundlePolicy,
+        sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::{
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         RTCPFeedback,
+        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
     },
-    track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
+    track::track_local::{TrackLocal, track_local_static_sample::TrackLocalStaticSample},
 };
 
 use crate::status::{self, GlobalStatus};
