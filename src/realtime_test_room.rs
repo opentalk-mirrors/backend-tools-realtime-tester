@@ -8,7 +8,7 @@ use opentalk_client::{
     Event, OpenTalkEvent, OpenTalkRecordingServiceEvent, RecorderAction, Room,
     types::signaling::{chat::Scope, recording::StreamStatus},
 };
-use rand::Rng;
+use rand::RngExt;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
