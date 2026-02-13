@@ -87,6 +87,7 @@ impl LiveKitCommunicationApi<'_> {
                 r#type: type_,
                 sdp: answer,
                 id: 0, // Undocumented, but livekit themselves use it with 0 as well
+                mid_to_track_id: Default::default(), // Livekit also uses the default here
             }))
             .await;
     }
@@ -98,6 +99,7 @@ impl LiveKitCommunicationApi<'_> {
                 r#type: type_,
                 sdp: answer,
                 id: 0, // Undocumented, but livekit themselves use it with 0 as well
+                mid_to_track_id: Default::default(), // Livekit also uses the default here
             }))
             .await;
     }

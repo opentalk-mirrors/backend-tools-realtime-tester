@@ -1,7 +1,9 @@
 FROM rust:slim-trixie AS builder
 
-RUN apt --update -y full-upgrade && apt install -y --no-install-recommends build-essential
-
+RUN apt --update -y full-upgrade && apt install -y --no-install-recommends build-essential && \
+    apt install -y pkg-config libglib2.0-dev \
+    # This is needed for the livekit crate in the compositor
+    libxext-dev libx11-dev libgl-dev libva-dev 
 WORKDIR /stress
 
 COPY ./Cargo.toml ./Cargo.toml
