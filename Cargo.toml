@@ -11,12 +11,6 @@ parking_lot = "0.12"
 pretty_env_logger = "0.5"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros"] }
-tt0270 = { package = "tokio-tungstenite", version = "0.27.0", features = [
-  "rustls-tls-native-roots",
-] }
-tt = { package = "tokio-tungstenite", version = "0.20.1", features = [
-  "rustls-tls-native-roots",
-] }
 serde = { version = "1", features = ["derive"] }
 config = { version = "0.15", default-features = false, features = ["toml"] }
 futures = "0.3"
@@ -30,6 +24,3 @@ axum = "0.8"
 livekit-api = { version = "0.4", features = ["signal-client-tokio"] }
 livekit-protocol = { version = "0.7" }
 prometheus = "0.14.0"
-
-[package.metadata.cargo-machete]
-ignored = ["tt0270", "tt"]

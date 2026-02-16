@@ -137,6 +137,7 @@ impl LiveKitCommunicationApi<'_> {
                     AudioTrackFeature::TfStereo.into(),
                     AudioTrackFeature::TfNoDtx.into(),
                 ],
+                packet_trailer_features: vec![],
             }))
             .await;
     }
