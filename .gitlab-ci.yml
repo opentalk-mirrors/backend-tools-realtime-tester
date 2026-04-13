@@ -1,6 +1,6 @@
 ---
 image:
-  name: git.opentalk.dev:5050/opentalk/backend/containers/rust:1.92.0-trixie
+  name: git.opentalk.dev:5050/opentalk/backend/containers/rust:1.94.1-trixie
   pull_policy: if-not-present
 
 stages:
