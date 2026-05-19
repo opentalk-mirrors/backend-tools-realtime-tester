@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
 use livekit_protocol::ParticipantTracks;
 use opentalk_client::{Participant, types::signaling::ParticipantId};
 

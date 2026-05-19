@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
 use std::{ops::Range, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
