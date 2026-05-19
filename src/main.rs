@@ -213,7 +213,7 @@ async fn join_room_and_run_signaling(
         DisplayName::from_str(&format!("{}-{}", settings.stress.name_prefix, index))?;
 
     let room = client
-        .connect_as_user(display_name, room.lock().await.id, None, true)
+        .connect_as_user(display_name, room.lock().await.id, None, false)
         .await?;
 
     let mut room = match room {

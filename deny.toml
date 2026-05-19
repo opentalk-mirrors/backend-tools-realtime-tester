@@ -37,6 +37,11 @@ yanked = "allow"
 # output a note when they are encountered.
 ignore = [
   "RUSTSEC-2023-0071",
+  # Waiting for livekit
+  "RUSTSEC-2026-0104",
+  "RUSTSEC-2026-0099",
+  "RUSTSEC-2026-0098",
+  "RUSTSEC-2025-0134",
 ]
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories
