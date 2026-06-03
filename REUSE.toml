@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+#
+# SPDX-License-Identifier: EUPL-1.2
+
+SPDX-PackageDownloadLocation = "https://git.opentalk.dev/opentalk/backend/tools/realtime-tester"
+SPDX-PackageName = "OpenTalk RealTime Tester"
+SPDX-PackageSupplier = "OpenTalk GmbH <mail@opentalk.eu>"
+version = 1
+
+[[annotations]]
+SPDX-FileCopyrightText = "OpenTalk GmbH <mail@opentalk.eu>"
+SPDX-License-Identifier = "EUPL-1.2"
+path = [
+  ".commitlintrc.json",
+  ".dockerignore",
+  "Cargo.lock",
+  "CHANGELOG.md",
+  "docs/**.md",
+  "docs/**.yml",
+  "renovate.json",
+  ".gitattributes",
+  "README.md",
+]
+precedence = "aggregate"
+
+[[annotations]]
+SPDX-FileCopyrightText = "2008 Blender Foundation / www.bigbuckbunny.org"
+SPDX-License-Identifier = "CC-BY-3.0"
+path = ["assets/audio.ogg", "assets/video.ivf"]
+precedence = "aggregate"

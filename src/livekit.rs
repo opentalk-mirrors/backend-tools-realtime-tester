@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
 use livekit_api::signal_client::{SignalClient, SignalEvent, SignalOptions};
 use livekit_protocol::{
     AddTrackRequest, AudioTrackFeature, BackupCodecPolicy, JoinResponse, LeaveRequest,

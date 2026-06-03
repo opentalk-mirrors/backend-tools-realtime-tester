@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+#
+# SPDX-License-Identifier: EUPL-1.2
+
 # This template contains all of the possible sections and their default values
 
 # Note that all fields that take a lint level have these possible values:
@@ -172,8 +176,6 @@ skip = [
   { name = "rand_chacha", version = "=0.3.1" },
   { name = "rand_core", version = "=0.6.4" },
   { name = "rand_core", version = "=0.9.5" },
-  { name = "rand", version = "=0.8.5" },
-  { name = "rand", version = "=0.9.2" },
   { name = "socket2", version = "=0.5.10" },
   { name = "strsim", version = "=0.10.0" },
   { name = "syn", version = "=1.0.109" },

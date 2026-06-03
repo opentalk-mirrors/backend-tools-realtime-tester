@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: OpenTalk GmbH <mail@opentalk.eu>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
 use std::net::SocketAddr;
 
 use config::{Config, ConfigError, Environment, File, FileFormat};
